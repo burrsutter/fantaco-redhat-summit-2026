@@ -144,10 +144,9 @@ elif [[ "$LLM_PROVIDER" == "litellm" && -n "${LLM_MODEL_NAME:-}" ]]; then
     # Also executes rather than narrates, but explores with shell commands first,
     # which costs extra turns. Viable fallback if gpt-oss-120b is unavailable.
     MODEL_CONTEXT_WINDOW=131072; MODEL_CONTEXT_TOKENS=100000; MODEL_MAX_TOKENS=8192
-  elif [[ "$LLM_MODEL_NAME" == "qwen3-235b" ]]; then
-    # Probed against the MaaS endpoint: 200k-token prompts are accepted, so this
-    # takes far more context than the 120k gpt-oss-120b tops out at. Emits no
-    # <think> block and no reasoning_content, so reasoning stays false below.
+  elif [[ "$LLM_MODEL_NAME" == "qwen3-235b" || "$LLM_MODEL_NAME" == "qwen3-235b-bedrock" ]]; then
+    # MaaS advertises 262144 max input tokens for the Bedrock alias; reserve
+    # headroom for output and the agent harness with a 200000-token budget.
     # Keep in sync with switch-provider.sh.
     MODEL_CONTEXT_WINDOW=262144; MODEL_CONTEXT_TOKENS=200000; MODEL_MAX_TOKENS=16384
   else
@@ -212,6 +211,23 @@ if [[ -n "$MLFLOW_ROUTE" ]]; then
   OTEL_HEADERS="x-mlflow-experiment-id=${EXPERIMENT_ID}"
 fi
 
+# ── Prefer RHOAI MLflow when the trace collector is deployed ──────────
+#
+# MUST mirror the same block in audience-reset.sh. Without it this script
+# silently reverts a migrated seat to the standalone MLflow: repatching one
+# seat on rosa-wv5l4 2026-11-23 restored its otel config and simultaneously
+# undid its endpoint, which is invisible unless you re-read openclaw.json.
+#
+# The collector exists because the gateway container has
+# automountServiceAccountToken off and so cannot present the bearer token
+# RHOAI MLflow requires. It also supplies X-MLflow-Workspace and
+# x-mlflow-experiment-id, so the seat needs no headers of its own.
+TRACE_COLLECTOR_NS="${TRACE_COLLECTOR_NS:-openclaw-tracing}"
+if oc get svc openclaw-mlflow-collector -n "$TRACE_COLLECTOR_NS" >/dev/null 2>&1; then
+  OTEL_ENDPOINT="http://openclaw-mlflow-collector.${TRACE_COLLECTOR_NS}.svc:4318/v1/traces"
+  OTEL_HEADERS=""
+fi
+
 # An opt-in namespace sends to the in-cluster fan-out collector. The collector
 # forwards the original spans to MLflow and a redacted copy to CloudWatch.
 TRACE_FORWARDER_ENDPOINT=""
@@ -273,6 +289,24 @@ if ("${AUDIENCE_HOST}") {
     if (o && o !== "https://" && origins.indexOf(o) === -1) origins.push(o);
   });
   c.gateway.controlUi.allowedOrigins = origins;
+}
+
+// 1a. Declare the 'main' agent so the UI can see the seeded workspace skills.
+//
+// The operator re-seeds openclaw.json with agents.list containing ONLY
+// 'default'. The gateway UI runs as agent 'main', and an undeclared agent
+// never resolves ~/.openclaw/workspace/skills, so /quote_builder fails for
+// attendees while the files are present and preflight is green:
+//   skills check --agent default -> Visible to model: 17
+//   skills check --agent main    -> Visible to model: 15
+// agents.defaults.workspace is already correct but does not apply to an
+// undeclared agent. Without this block the fix is undone by the next restart.
+c.agents = c.agents || {};
+c.agents.defaults = c.agents.defaults || {};
+var ws = c.agents.defaults.workspace || "~/.openclaw/workspace";
+c.agents.list = c.agents.list || [];
+if (!c.agents.list.some(function (a) { return a && a.id === "main"; })) {
+  c.agents.list.push({ id: "main", name: "OpenClaw Assistant", workspace: ws });
 }
 
 // 1b. Legacy password cleanup — remove stale gateway.password from pre-token configs
