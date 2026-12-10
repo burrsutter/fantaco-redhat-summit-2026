@@ -143,7 +143,7 @@ PROMPTS=(
   '8|Lets test the skill, Greet Marvin|Jambo,Bonjour,Aloha|skip'
   '9|Create another skill that manages personal customer notes that uses the workspace memory and when creating the notes identifies the customer. If there is any confusion related to the customer name ask for clarity using the customer database add the URL to our internal customer browser for that specific customer|skill,created,note|skip'
   '10|Who are the contacts for Tech Solutions?|contact|skip'
-  '10|Update my personal notes of Tech Solutions CEO David his wife name is Bianca, they have two children ages 4 and 8, Blake and Dion He is a big fan of Van Halen|note,saved,updated,memory|skip'
+  '10|Update my personal notes of Tech Solutions CEO David his wife name is Bianca, they have two children ages 4 and 8, Blake and Dion He is a big fan of Def Leppard|note,saved,updated,memory|skip'
   '11|who is my primary contact at NovaSpark AI Labs?|contact,NovaSpark|skip'
   '11a|Give me a full account briefing for NovaSpark AI Labs — contacts, recent orders, invoices, and any projects|NovaSpark,order,invoice,project|skip'
   '12|Start a new project for customer NovaSpark AI Labs based on theme Enchanted Forest|project,created,Enchanted|skip'
