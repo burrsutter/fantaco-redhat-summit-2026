@@ -415,20 +415,12 @@ print(sum(1 for i in items
 
   # THE ONLY CHECK THAT PROVES THE MODEL CHAIN. Everything upstream of it can
   # be Ready while the gateway answers 503 or the key was never valid.
-  #
-  # max_tokens 512, NOT 5, and that is about the model rather than the check.
-  # A reasoning model bills its thinking to completion_tokens before any
-  # content exists, so a tiny budget returns HTTP 200 with finish_reason
-  # "length" and an EMPTY answer. Measured on amazon-ergo-a55b: 20 tokens
-  # gave nothing, 2048 gave "OK" for 37. This check only reads the status
-  # code, so it would have passed either way -- but a human reading the log
-  # next to an empty answer would reasonably conclude the demo is broken.
   local key code
   key=$(oc get secret maas-api-key -n agentic-user1 -o jsonpath='{.data.api-key}' 2>/dev/null | base64 -d 2>/dev/null || true)
   if [[ -n "$key" && -n "$APPS_DOMAIN" ]]; then
     code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 90 \
       -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
-      -d '{"model":"qwen3-235b-a22b","messages":[{"role":"user","content":"ok"}],"max_tokens":512}' \
+      -d '{"model":"qwen3-235b-a22b","messages":[{"role":"user","content":"ok"}],"max_tokens":5}' \
       "https://maas.${APPS_DOMAIN}/v1/chat/completions" 2>/dev/null || echo 000)
     [[ "$code" == "200" ]] && ok "inference through the MaaS gateway: 200" \
                            || fail "inference through the MaaS gateway: $code"

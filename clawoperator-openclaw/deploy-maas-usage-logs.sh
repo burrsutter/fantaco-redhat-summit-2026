@@ -47,7 +47,7 @@ gateway_ok() {
   domain=$(oc get ingresses.config/cluster -o jsonpath='{.spec.domain}' 2>/dev/null)
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 \
     -H "Authorization: Bearer $k" -H 'Content-Type: application/json' \
-    -d '{"model":"'"${LLM_MODEL_NAME:-qwen3-235b-a22b}"'","messages":[{"role":"user","content":"ok"}],"max_tokens":512}' \
+    -d '{"model":"'"${LLM_MODEL_NAME:-qwen3-235b-a22b}"'","messages":[{"role":"user","content":"ok"}],"max_tokens":5}' \
     "${MAAS_URL:-https://maas.${domain}}/v1/chat/completions" 2>/dev/null)
   [[ "$code" == "200" ]] && { ok "inference still OK (HTTP 200)"; return 0; }
   bad "INFERENCE RETURNED HTTP $code — roll back: $0 --disable"
