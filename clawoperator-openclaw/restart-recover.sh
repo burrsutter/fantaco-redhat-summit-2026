@@ -37,33 +37,41 @@ ok(){ echo "  ${G}✓${N} $*"; }; bad(){ echo "  ${R}✗${N} $*"; }; warn(){ ech
 oc whoami >/dev/null 2>&1 || { echo "not logged in" >&2; exit 1; }
 
 echo "── sandboxes ──────────────────────────────────────"
-SUSPENDED=$(oc get sandboxes -n "$OS_NS" -o json 2>/dev/null | python3 -c '
-import sys,json
-try: items=json.load(sys.stdin)["items"]
-except Exception: raise SystemExit
-for i in items:
-    c={x["type"]:x["status"] for x in i.get("status",{}).get("conditions",[])}
-    if c.get("Ready")!="True": print(i["metadata"]["name"])' 2>/dev/null)
-NS_COUNT=$(echo "$SUSPENDED" | grep -c . || true)
-if [ "${NS_COUNT:-0}" -eq 0 ]; then ok "all sandboxes Ready"; else
-  warn "$NS_COUNT sandbox(es) not Ready"
-  if [ "$MODE" = repair ]; then
-    for s in $SUSPENDED; do oc delete sandbox "$s" -n "$OS_NS" --wait=false >/dev/null 2>&1; done
-    # WAIT FOR THEM TO ACTUALLY GO before the syncs below re-trigger.
-    # --wait=false returns immediately, and the provisioning hook checks
-    # `openshell sandbox get` -- a CR still terminating reads as present, so
-    # the hook logs "already exists, reusing it", exits 0, and the sync
-    # reports "successfully synced (all tasks run)". Then the CRs finish
-    # deleting and the cluster has zero sandboxes behind 30 green
-    # Applications. Measured here: that is exactly what the first version of
-    # this script did.
-    for i in $(seq 1 60); do
-      left=$(oc get sandboxes -n "$OS_NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')
-      [ "${left:-0}" -eq 0 ] && break
-      [ "$i" = 60 ] && warn "$left sandbox CR(s) still terminating; syncing anyway"
-      sleep 5
-    done
-    ok "deleted $NS_COUNT suspended sandbox CR(s) and waited for them to go"
+# START THEM. DO NOT DELETE AND REPROVISION THEM.
+#
+# The gateway's SQLite survives a cluster restart intact -- every workspace
+# and every sandbox is still there -- but it records them as Stopped, so it
+# creates the Kubernetes CR with .spec.operatingMode: Suspended and the
+# controller correctly deletes the pod:
+#
+#   "Deleting Pod because .Spec.OperatingMode is Suspended"
+#
+# Nothing is broken. They need starting, and that is one call each, about
+# 30 seconds, NON-DESTRUCTIVE -- the workspace PVC is retained, so the
+# attendee's conversation, skills and config all survive.
+#
+# The first version of this script deleted the CRs and forced 30 full
+# reprovisions instead. That was slower, it threw away every attendee's
+# workspace, and it did not even work: the hooks re-suspend a sandbox as
+# part of reprovisioning, so they fought the starts and readiness never
+# climbed past 7 of 30. ASK THE GATEWAY what state it thinks things are in
+# before assuming Kubernetes is the source of truth -- `openshell sandbox
+# list` said "Stopped" the first time it was asked.
+TOOLS=$(oc get pods -n "$OS_NS" --no-headers 2>/dev/null | awk '/openshell-tools/{print $1; exit}')
+if [ -z "$TOOLS" ]; then bad "no openshell-tools pod; cannot reach the gateway CLI"; else
+  STOPPED=$(oc exec -n "$OS_NS" "$TOOLS" -c tools -- sh -c \
+    "export OPENSHELL_GATEWAY_URL=$GW; for w in \$(openshell workspace list 2>/dev/null | tail -n +2 | awk '/claws|agentic/{print \$1}'); do \
+       openshell sandbox list --workspace \$w 2>/dev/null | tail -n +2 | awk -v w=\$w '\$2!=\"Ready\"{print w}'; done" 2>/dev/null | sort -u)
+  SC=$(echo "$STOPPED" | grep -c . || true)
+  if [ "${SC:-0}" -eq 0 ]; then ok "every sandbox the gateway knows is Ready"; else
+    warn "$SC sandbox(es) not Ready"
+    if [ "$MODE" = repair ]; then
+      for w in $STOPPED; do
+        oc exec -n "$OS_NS" "$TOOLS" -c tools -- sh -c \
+          "export OPENSHELL_GATEWAY_URL=$GW; openshell sandbox start --workspace $w claw" >/dev/null 2>&1
+      done
+      ok "started $SC sandbox(es) -- workspaces preserved"
+    fi
   fi
 fi
 
@@ -104,7 +112,11 @@ fi
 # It can still park at "waiting for healthy state of ..." if the tenant's
 # console proxy has not come back yet -- that is a wave gate, not a failure.
 # Give the cluster a few minutes after a restart before running this.
-echo "── re-trigger the per-tenant syncs ────────────────"
+# ONLY IF A TENANT HAS NO SANDBOX AT ALL. A sandbox that merely needs
+# starting is handled above; re-syncing it here would spawn a hook that
+# re-suspends it and undo the start. Measured: with 30 hooks running, every
+# start was reverted within seconds.
+echo "── tenants with no sandbox at all ─────────────────"
 # PER-TENANT ONLY. `/openshell$/` also matches bootstrap-infra-openshell,
 # which is the GATEWAY chart -- force-syncing that rolls the StatefulSet
 # every sandbox on the cluster is attached to, turning a repair into an
