@@ -49,7 +49,21 @@ if [ "${NS_COUNT:-0}" -eq 0 ]; then ok "all sandboxes Ready"; else
   warn "$NS_COUNT sandbox(es) not Ready"
   if [ "$MODE" = repair ]; then
     for s in $SUSPENDED; do oc delete sandbox "$s" -n "$OS_NS" --wait=false >/dev/null 2>&1; done
-    ok "deleted $NS_COUNT suspended sandbox CR(s) so the hooks rebuild them"
+    # WAIT FOR THEM TO ACTUALLY GO before the syncs below re-trigger.
+    # --wait=false returns immediately, and the provisioning hook checks
+    # `openshell sandbox get` -- a CR still terminating reads as present, so
+    # the hook logs "already exists, reusing it", exits 0, and the sync
+    # reports "successfully synced (all tasks run)". Then the CRs finish
+    # deleting and the cluster has zero sandboxes behind 30 green
+    # Applications. Measured here: that is exactly what the first version of
+    # this script did.
+    for i in $(seq 1 60); do
+      left=$(oc get sandboxes -n "$OS_NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')
+      [ "${left:-0}" -eq 0 ] && break
+      [ "$i" = 60 ] && warn "$left sandbox CR(s) still terminating; syncing anyway"
+      sleep 5
+    done
+    ok "deleted $NS_COUNT suspended sandbox CR(s) and waited for them to go"
   fi
 fi
 
@@ -70,7 +84,13 @@ if [ "${SC:-0}" -eq 0 ]; then ok "no stale hook Jobs"; else
 fi
 
 echo "── re-trigger the per-tenant syncs ────────────────"
-APPS=$(oc get applications -n openshift-gitops --no-headers 2>/dev/null | awk '$1 ~ /openshell$/ {print $1}')
+# PER-TENANT ONLY. `/openshell$/` also matches bootstrap-infra-openshell,
+# which is the GATEWAY chart -- force-syncing that rolls the StatefulSet
+# every sandbox on the cluster is attached to, turning a repair into an
+# outage. Tenant Applications are claws-<id>-openshell; the platform ones
+# are bootstrap-infra-*.
+APPS=$(oc get applications -n openshift-gitops --no-headers 2>/dev/null \
+        | awk '$1 ~ /openshell$/ && $1 !~ /^bootstrap-/ {print $1}')
 AC=$(echo "$APPS" | grep -c . || true)
 if [ "$MODE" = repair ] && [ "${AC:-0}" -gt 0 ]; then
   for a in $APPS; do
