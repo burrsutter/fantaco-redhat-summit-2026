@@ -85,6 +85,14 @@ fail() { bad "$*"; FAILED=$((FAILED + 1)); }
 [[ -f "$SCRIPT_DIR/../.env" ]] && . "$SCRIPT_DIR/../.env"
 MAAS_KEY="${MAAS_UPSTREAM_API_KEY:-}"
 
+# THE MODEL TRAVELS WITH THE KEY, and on a standalone install nothing else
+# supplies it. An RHDP order injects litemaas.model; here the chart falls back
+# to its own `maas.model` default, which is a model the key may not serve at
+# all. The RHDP key issued for rosa-jm92h serves ONLY amazon-ergo-a55b, so a
+# chart defaulting to qwen gives you a MaaS chain that reaches Ready and then
+# 400s on every inference. Empty means "trust the chart default".
+MAAS_MODEL="${MAAS_MODEL:-}"
+
 # ── Discovery ────────────────────────────────────────────────────────────────
 # Every value here exists because Helm cannot find it out for itself under
 # Argo, and every one of them has a measured failure attached.
@@ -151,6 +159,8 @@ report_discovery() {
   ok "seats            $SEATS"
   ok "chart MCG        $ODF_MCG $( [[ "$ODF_MCG" == false ]] && echo '(ODF already present)')"
   ok "control plane    ${TOPOLOGY:-unknown}"
+  [[ -n "$MAAS_MODEL" ]] && ok "model            $MAAS_MODEL" \
+                         || warn "model            not set in ../.env; the chart default will be used"
   if [[ -n "$MAAS_KEY" ]]; then
     ok "upstream MaaS key present (${#MAAS_KEY} chars)"
   else
@@ -241,6 +251,7 @@ spec:
         - name: components.odfMcg.enabled
           value: "$ODF_MCG"
 $( [[ -n "$TLS_SECRET" ]] && printf '        - name: maas.tlsSecretName\n          value: "%s"\n' "$TLS_SECRET" )
+$( [[ -n "$MAAS_MODEL"  ]] && printf '        - name: maas.model\n          value: "%s"\n' "$MAAS_MODEL" )
         - name: maas.upstreamApiKey
           value: "$MAAS_KEY"
   destination:
@@ -423,15 +434,31 @@ print(sum(1 for i in items
   # gave nothing, 2048 gave "OK" for 37. This check only reads the status
   # code, so it would have passed either way -- but a human reading the log
   # next to an empty answer would reasonably conclude the demo is broken.
-  local key code
+  #
+  # AND IT READS THE ANSWER, not just the status. The two ways this check
+  # lied before were a model name the key does not serve, and a reasoning
+  # model returning 200 with an empty string. Both are invisible to %{http_code}.
+  local key code body answer model
+  model="${MAAS_MODEL:-qwen3-235b-a22b}"
   key=$(oc get secret maas-api-key -n agentic-user1 -o jsonpath='{.data.api-key}' 2>/dev/null | base64 -d 2>/dev/null || true)
   if [[ -n "$key" && -n "$APPS_DOMAIN" ]]; then
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 90 \
+    body=$(mktemp)
+    code=$(curl -s -o "$body" -w '%{http_code}' --max-time 90 \
       -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
-      -d '{"model":"qwen3-235b-a22b","messages":[{"role":"user","content":"ok"}],"max_tokens":512}' \
+      -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with exactly: OK\"}],\"max_tokens\":512}" \
       "https://maas.${APPS_DOMAIN}/v1/chat/completions" 2>/dev/null || echo 000)
-    [[ "$code" == "200" ]] && ok "inference through the MaaS gateway: 200" \
-                           || fail "inference through the MaaS gateway: $code"
+    answer=$(python3 -I -c '
+import sys, json
+try: print(json.load(open(sys.argv[1]))["choices"][0]["message"]["content"].strip())
+except Exception: print("")' "$body" 2>/dev/null || true)
+    rm -f "$body"
+    if [[ "$code" != "200" ]]; then
+      fail "inference through the MaaS gateway: $code (model $model)"
+    elif [[ -z "$answer" ]]; then
+      fail "inference returned 200 but an EMPTY answer (model $model) — raise max_tokens or check the model name"
+    else
+      ok "inference through the MaaS gateway: 200, $model said \"$answer\""
+    fi
   else
     fail "inference: no key in agentic-user1 to test with"
   fi
