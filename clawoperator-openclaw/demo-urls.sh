@@ -131,6 +131,31 @@ for GUID in "${CLUSTER_GUIDS_LIST[@]}"; do
   fi
 done
 
+# THE LOCAL FILE ONLY EXISTS ON A SCRIPTS INSTALL, and there is no longer any
+# reason to assume one. .state/<guid>/broker.env is written by
+# update-broker-ocp.sh; on a GitOps install the broker-refresh hook registers
+# the pool from inside the cluster and nothing is ever written here. The
+# effect was not a missing line but a missing QR CODE -- demo-urls.sh printed
+# "not found (run audience-reset.sh first)" and skipped the code entirely, on
+# a cluster whose broker was serving 150 seats perfectly. Measured on
+# rosa-jm92h 2026-12-15.
+#
+# So fall back to the cluster, which is authoritative either way. The audience
+# code is read off a seat Route rather than recomputed from the guid: the
+# broker derives it from the route hostnames (claw-<code>-user<N>), so the
+# hostname IS the answer and a second derivation is one more thing that can
+# disagree.
+if [[ -z "$BROKER_AUDIENCE_ID" ]]; then
+  BROKER_AUDIENCE_ID=$(oc get route -A \
+    -o jsonpath='{range .items[*]}{.spec.host}{"\n"}{end}' 2>/dev/null \
+    | grep -m1 '^claw-[a-z0-9]*-user' \
+    | sed -n 's/^claw-\([a-z0-9]*\)-user.*/\1/p' || true)
+fi
+if [[ -z "$BROKER_STATUS_KEY" ]]; then
+  BROKER_STATUS_KEY=$(oc get secret session-broker-status -n session-broker \
+    -o jsonpath='{.data.status-key}' 2>/dev/null | base64 -d 2>/dev/null || true)
+fi
+
 # ══════════════════════════════════════════════════════════════════════
 # Per-cluster URLs
 # ══════════════════════════════════════════════════════════════════════
@@ -316,7 +341,13 @@ except: print('unknown')
 elif [[ "$LLM_PROVIDER" == "gcp" ]]; then
   echo -e "    Provider:         ${DIM}gcp (${GEMINI_MODEL:-unknown})${RESET}"
 elif [[ "$LLM_PROVIDER" == "rhdp-maas" ]]; then
-  echo -e "    Provider:         ${DIM}rhdp-maas (${LLM_MODEL_NAME:-unknown})${RESET}"
+  # MAAS_MODEL FIRST, and the two disagree in practice. LLM_MODEL_NAME is the
+  # seat-side model name and goes stale: on rosa-jm92h .env still carried
+  # qwen3-235b-a22b from a previous cluster while MAAS_MODEL -- the value
+  # actually handed to the chart, and the only model the RHDP key will serve
+  # -- was amazon-ergo-a55b. This line is read off a stage, so printing the
+  # wrong model is worse than printing none.
+  echo -e "    Provider:         ${DIM}rhdp-maas (${MAAS_MODEL:-${LLM_MODEL_NAME:-unknown}})${RESET}"
 else
   echo -e "    Provider:         ${DIM}${LLM_PROVIDER:-not set}${RESET}"
 fi
