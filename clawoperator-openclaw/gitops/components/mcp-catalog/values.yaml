@@ -3,7 +3,32 @@ mcpCatalog:
   # Which seat's MCP servers the catalog points at. The catalog is
   # cluster-scoped, so 100 seats x 3 servers would be 300 near-identical
   # entries; one seat acts as the exemplar.
-  exemplarNamespace: "agentic-user1"
+  # The namespace whose MCP Services the catalog advertises as exemplars.
+  #
+  # Was "agentic-user1", which is the SCRIPTS fleet's naming. In the
+  # tenant model there is no agentic-userN: namespaces are user-<guid>
+  # -claws, created by tenant orders that run AFTER the cluster chart, so
+  # at cluster-install time no valid value exists yet. Left empty, and the
+  # ConfigMap template refuses to render rather than advertising hosts
+  # like mcp-customer-service..svc that resolve to nothing.
+  #
+  # Set it once a tenant exists (any long-lived one will do) and re-sync,
+  # or leave components.mcpCatalog.enabled=false. Enabling it with no
+  # exemplar is the one combination that produces a catalog which looks
+  # configured and fails every tool call.
+  exemplarNamespace: ""
+
+  # Pick an exemplar automatically when exemplarNamespace is empty, which in
+  # the tenant model it always is at cluster-install time. See
+  # templates/exemplar-discovery-job.yaml: a PostSync hook finds a tenant that
+  # genuinely has all three MCP Services, writes the ConfigMap, and re-points
+  # it if that tenant later disappears. Without this the catalog is enabled,
+  # visible, and permanently empty -- 15 tenants and 45 running MCP Services
+  # on cluster-fvmhh, and nothing in the dashboard.
+  autoDiscoverExemplar: true
+  # How a tenant namespace is recognised.
+  tenantLabel: "demo.redhat.com/application=openclaw-on-openshift"
+  image: "image-registry.openshift-image-registry.svc:5000/openshift/cli:latest"
 
   # Reveal the catalog in the dashboard nav. The ConfigMap above is only
   # half the job -- these flags default to false, and with them off the

@@ -1,0 +1,145 @@
+{{- if and (not .Values.mcpCatalog.exemplarNamespace) .Values.mcpCatalog.autoDiscoverExemplar }}
+{{/*
+FIND AN EXEMPLAR TENANT AT RUN TIME, because the chart cannot know one.
+
+configmap.yaml renders the catalog only when mcpCatalog.exemplarNamespace is
+set, and in the tenant model nothing can set it at cluster-install time:
+namespaces are user-<guid>-claws, created by tenant orders that run AFTER
+this chart. So the honest default is empty -- and the result is a catalog
+that is enabled, visible in the nav, and permanently EMPTY. Measured on
+cluster-fvmhh: 15 tenants, 45 MCP Services running, every sandboxed agent
+correctly wired to its own three, and Models -> MCP Catalog showing nothing,
+because gen-ai-aa-mcp-servers did not exist.
+
+This hook closes that without making anyone remember. It runs after every
+sync, picks a tenant that genuinely has all three Services, and writes the
+ConfigMap itself.
+
+IT RE-POINTS, NOT JUST CREATES. A tenant is not permanent: orders expire and
+namespaces go away. If the ConfigMap already names a namespace whose Services
+are gone, the catalog looks configured and every tool call fails to resolve
+-- the exact failure the empty default exists to avoid, arrived at from the
+other direction. So the hook re-checks the current target each run and only
+leaves it alone while it is still valid.
+
+NOT RENDERED AS A RESOURCE, deliberately. configmap.yaml owns
+gen-ai-aa-mcp-servers when an explicit exemplar is given; this hook owns it
+when there is none. They are mutually exclusive by the `if` above, so Argo
+and the hook can never fight over the same object.
+*/}}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mcp-catalog-exemplar
+  namespace: {{ .Values.mcpCatalog.dashboardNamespace }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mcp-catalog-exemplar
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces", "services"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "create", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: mcp-catalog-exemplar
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mcp-catalog-exemplar
+subjects:
+  - kind: ServiceAccount
+    name: mcp-catalog-exemplar
+    namespace: {{ .Values.mcpCatalog.dashboardNamespace }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mcp-catalog-exemplar
+  namespace: {{ .Values.mcpCatalog.dashboardNamespace }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "5"
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      serviceAccountName: mcp-catalog-exemplar
+      restartPolicy: OnFailure
+      containers:
+        - name: discover
+          image: {{ .Values.mcpCatalog.image | quote }}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -euo pipefail
+              DASH={{ .Values.mcpCatalog.dashboardNamespace | quote }}
+              CM=gen-ai-aa-mcp-servers
+              LABEL={{ .Values.mcpCatalog.tenantLabel | quote }}
+
+              has_all_three() {
+                local ns="$1" s
+                for s in mcp-customer-service mcp-product-service mcp-sales-order-service; do
+                  oc get svc "$s" -n "$ns" >/dev/null 2>&1 || return 1
+                done
+                return 0
+              }
+
+              # Leave a good target alone. Re-pointing a working catalog on
+              # every sync would churn it for no reason.
+              CUR=$(oc get cm "$CM" -n "$DASH" -o jsonpath='{.data.FantaCo-Customer}' 2>/dev/null \
+                      | sed -n 's|.*mcp-customer-service\.\([a-z0-9-]*\)\.svc.*|\1|p' | head -1)
+              if [ -n "${CUR:-}" ] && has_all_three "$CUR"; then
+                echo "catalog already points at $CUR, which still has all three Services"
+                exit 0
+              fi
+              [ -n "${CUR:-}" ] && echo "current target $CUR is gone or incomplete; re-pointing"
+
+              # Deterministic: sorted, so repeated runs on an unchanged
+              # cluster pick the same tenant and the ConfigMap stops moving.
+              NS=""
+              for n in $(oc get ns -l "$LABEL" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null | sort); do
+                if has_all_three "$n"; then NS="$n"; break; fi
+              done
+
+              if [ -z "$NS" ]; then
+                echo "no namespace carries all three MCP Services yet."
+                echo "Nothing written: an entry pointing at a namespace that does"
+                echo "not serve them is worse than an empty catalog, because the"
+                echo "page then looks configured and every tool call fails."
+                echo "This hook runs again on the next sync, once tenants exist."
+                exit 0
+              fi
+              echo "exemplar: $NS"
+
+              oc create configmap "$CM" -n "$DASH" \
+                --from-literal=FantaCo-Customer="{\"url\":\"http://mcp-customer-service.${NS}.svc.cluster.local:9001/mcp\",\"description\":\"FantaCo customer records: lookup, 360-degree profile and account history.\"}" \
+                --from-literal=FantaCo-Product="{\"url\":\"http://mcp-product-service.${NS}.svc.cluster.local:9003/mcp\",\"description\":\"FantaCo product catalogue: search, pricing and stock levels.\"}" \
+                --from-literal=FantaCo-Sales-Order="{\"url\":\"http://mcp-sales-order-service.${NS}.svc.cluster.local:9004/mcp\",\"description\":\"FantaCo sales orders: create, look up and track orders.\"}" \
+                --dry-run=client -o yaml \
+                | oc label -f - --local -o yaml demo.redhat.com/application=openclaw-on-openshift \
+                | oc apply -f - >/dev/null
+              echo "wrote $CM in $DASH pointing at $NS"
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+{{- end }}

@@ -43,7 +43,27 @@ HTTP and want the MCP Accept header. 406 means the server is UP. `/`,
   and is not. In the tenant model there is no "seat 1" to fall back
   to, so this has to be named explicitly or the component turned off.
 */ -}}
-{{- $ns := required "mcpCatalog.exemplarNamespace is empty — the catalog would render unresolvable hosts like mcp-customer-service..svc. Name a namespace that will exist for the life of the event, or set components.mcpCatalog.enabled=false." .Values.mcpCatalog.exemplarNamespace }}
+{{- /*
+Skip the catalog when there is no exemplar namespace, rather than failing
+the whole component.
+
+This used to be `required`, which coupled two unrelated things: the MCP
+catalog CONTENT (needs a tenant namespace, which does not exist when the
+cluster chart runs) and the RHOAI dashboard FEATURE FLAGS set by
+dashboard-flags-job.yaml in this same component — externalModels,
+genAiStudio, modelAsService, promptManagement, mcpRegistry,
+observabilityDashboard.
+
+Because the flags lived behind that `required`, turning the catalog off
+(the only option at cluster-install time) also left every flag unset, and
+AI hub -> Models -> Deployments showed no "External models" tab at all,
+so the RHDP MaaS model looked absent. Observed on cluster-d6vfx.
+
+Now the component always renders the flags, and the catalog ConfigMap
+appears once an exemplar namespace is supplied.
+*/ -}}
+{{- if .Values.mcpCatalog.exemplarNamespace }}
+{{- $ns := .Values.mcpCatalog.exemplarNamespace }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -79,3 +99,4 @@ data:
       "url": "http://mcp-sales-order-service.{{ $ns }}.svc.cluster.local:9004/mcp",
       "description": "FantaCo sales orders: create, look up and track orders."
     }
+{{- end }}

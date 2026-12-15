@@ -20,6 +20,21 @@ operator, with many other fields in it. Owning it in Helm would mean
 asserting values for settings this chart knows nothing about.
 
 The dashboard CACHES the CR, so the rollout restart is not optional.
+
+THE SERVICE ACCOUNT IS DELIBERATELY NOT A HOOK, and that is what makes
+any of this run. A PostSync hook only fires when Argo performs a sync,
+and hook resources are not part of the diff. configmap.yaml carries the
+openclaw.dev/hook-config anchor for exactly that reason -- but it is
+gated on exemplarNamespace, which is EMPTY on every fresh tenant-model
+order. With it gated out this component rendered nothing but hooks, so
+Argo had no manifests, never ran an operation, and the flags were never
+set: Application green at the right revision, operationState empty, and
+Gen AI studio / AI assets / MCP catalog simply absent from the nav.
+Measured on cluster-z5spv 2026-12-08, 15 tenants, every flag unset.
+
+So the anchor has to live on something that renders unconditionally.
+The ServiceAccount is the natural choice -- the Job needs it anyway,
+and an ordinary SA is created during Sync, before PostSync runs.
 */}}
 ---
 apiVersion: v1
@@ -28,8 +43,10 @@ metadata:
   name: mcp-dashboard-flags
   namespace: {{ .Values.mcpCatalog.dashboardNamespace }}
   annotations:
-    argocd.argoproj.io/hook: PostSync
-    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    # Same hash configmap.yaml uses, on a resource that always renders:
+    # changing the hook's inputs gives Argo a diff to notice, so the hook
+    # re-runs instead of sitting Synced and stale.
+    openclaw.dev/hook-config: {{ printf "%v|%v" .Values.mcpCatalog.setDashboardFlags .Values.mcpCatalog.dashboardFlags | sha256sum | trunc 16 }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
