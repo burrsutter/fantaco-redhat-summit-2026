@@ -1,164 +1,83 @@
-# Demo links — `rosa-jm92h`
+# Demo links
 
-ROSA **HCP** cluster `rosa-jm92h.8yvu.p3.openshiftapps.com`, us-east-2,
-installed with `../install-gitops.sh` from branch `feat/gitops-openclaw-demo`.
-**150 sandboxed seats**, model `amazon-ergo-a55b`, 14 nodes
-(2 x m6a.xlarge + 12 x m6a.4xlarge).
+**The per-cluster link sheet is NOT in git.** It is generated into
+`../.state/<guid>/DEMO-LINKS.md`, which is gitignored, alongside the other
+per-cluster artefacts (`seats.htpasswd`, `broker.env`).
 
-Regenerate for another cluster with `../demo-urls.sh`, or read the routes
-directly — every link below is `oc get route -A`, not written by hand.
+This file used to be a committed snapshot of one cluster. That is how it came
+to describe `s4p7f` — 30 seats, `qwen3-235b-a22b`, the operator path — long
+after that cluster was gone, while being the first thing anyone opened. A
+cluster-specific document in git is stale by construction and cannot be right
+for the next order.
 
-> **This is a SANDBOXED (OpenShell) install, not the operator path.** There is
-> no Claw CR, no `claws` CRD, no `deployment/instance`, no `audience` Route.
-> Anything in the older runbooks that starts `oc get claw` does not apply.
-> `../demo-preflight.sh` refuses to run here by design and tells you so.
-
-## For attendees
-
-One URL for everyone. The broker assigns a free seat per visitor:
-
-```
-https://session-broker-session-broker.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com/4fb90
-```
-
-`../demo-urls.sh` prints this with a scannable QR code.
-
-Individual seats, if you need to hand one out directly:
-
-```
-https://claw-4fb90-user<N>.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com   N = 1..150
-```
-
-The `4fb90` code is derived from the cluster GUID and is stable for the life
-of the cluster. **Prefer a `claw-…-user<N>` URL when testing before the
-event** — hitting the audience URL consumes a seat assignment.
-
-**Login:** `agentic-user<N>`, via the **`seats`** identity provider on the
-login page. Not `cluster-admin`, which is the admin htpasswd IdP.
-
-One shared password for every seat, derived rather than random — never
-committed, compute it when you need it:
+## Generate it
 
 ```bash
-printf '%s-seats-v1' "$GUID" | shasum -a 256 | cut -c1-12
+./demo-urls.sh            # stage-ready URLs, QR code, model provider
+./demo-urls.sh 3          # use agentic-user3 for the FantaCo UI links
 ```
 
-The chart derives it the same way, which is why `seat-keys` can log in as each
-seat to mint its key. Any attendee can log in as any other seat — right for a
-workshop where it goes on a slide, wrong to leave running afterwards.
+`demo-urls.sh` reads the cluster, not a file: the audience code comes off a
+seat Route hostname (`claw-<code>-user<N>`, which is what the broker derives
+its id from) and the status key from `secret/session-broker-status`. It works
+on a GitOps install, where `.state/<guid>/broker.env` never exists because the
+`broker-refresh` hook registers the pool from inside the cluster.
 
-## Presenter and platform
+Everything else is `oc get route -A`.
 
-| What | URL |
-|---|---|
-| OpenShift console | <https://console-openshift-console.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com> |
-| RHOAI dashboard | <https://rhods-dashboard-redhat-ods-applications.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com> |
-| MaaS gateway | <https://maas.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com> |
-| ArgoCD | <https://openshift-gitops-server-openshift-gitops.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com> |
-| OpenShell console | <https://openshell-console.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com> |
-| Model catalog | <https://model-catalog.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com> |
-| Data science gateway | <https://data-science-gateway.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com> |
-| RH AI | <https://rh-ai.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com> |
+## Which topology am I on?
 
-Console admin: `cluster-admin`, password from the RHDP order page.
-
-**There is no Keycloak/`sso` route on this cluster** — that is an RHDP
-sandbox thing and ROSA does not have it. Older link lists include it.
-
-### Broker status board
+This decides whether half the older runbooks apply at all.
 
 ```bash
-# the key is on the cluster, not in .state/ on a GitOps install
-oc get secret session-broker-status -n session-broker \
-  -o jsonpath='{.data.status-key}' | base64 -d
+oc get crd | grep -c claws   # 0 = SANDBOXED (OpenShell), 1 = operator path
 ```
 
-Then `https://session-broker-session-broker.apps.…/status?key=<key>`.
-`/status` is an HTML dashboard; `/status/api?key=…` returns the JSON.
+**Sandboxed** seats have no Claw CR, no `deployment/instance`, no `app=claw`
+pods and no `audience` Route. The attendee entry point is the
+`openshell-console` Route (`claw-<code>-user<N>`), and the agent runs in an
+`agentic-user<N>--claw` pod in the `openshell` namespace. Anything starting
+`oc get claw` or `oc exec deployment/instance` is operator-path only —
+`demo-preflight.sh` and `demo-flow-test.sh` both are, and the former now
+refuses to run rather than reporting nonsense.
 
-`/admin/*` is **403 from outside** and that is deliberate. To clear
-assignments between rehearsals without changing the audience code:
+## Verifying a cluster
 
 ```bash
-POD=$(oc get pods -n session-broker --no-headers \
-       | awk '/^session-broker-[a-z0-9]+-/ && $3=="Running"{print $1; exit}')
-oc exec -n session-broker "$POD" -- \
-  sh -c 'curl -s -X POST "http://localhost:3000/admin/reset?key=$BROKER_STATUS_KEY"'
+SEATS=<n> ./install-gitops.sh --verify
 ```
 
-The audience code and therefore the QR code survive a reset; only
-assignments are wiped.
-
-### Observability
-
-| What | URL |
-|---|---|
-| Logs (console) | <https://console-openshift-console.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com/monitoring/logs> |
-| Loki | <https://logging-loki-openshift-logging.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com> |
-| Cluster Thanos | <https://thanos-querier-openshift-monitoring.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com> |
-| RHOAI Prometheus | <https://data-science-prometheus-route-redhat-ods-monitoring.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com> |
-| RHOAI Thanos | <https://data-science-thanos-querier-route-redhat-ods-monitoring.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com> |
-| NooBaa (object store) | <https://noobaa-mgmt-openshift-storage.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com> |
-| Tekton results API | <https://tekton-results-api-openshift-pipelines.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com> |
-
-**Standalone MLflow has no route** — reach it in-cluster at
-`http://mlflow.mlflow.svc.cluster.local:5000`, or port-forward. Grafana and
-Langfuse are not deployed here, so `demo-urls.sh` reporting "route not found"
-for those three is correct, not a fault.
-
-## Per-seat backends
-
-Each `agentic-user<N>` namespace exposes, mostly for debugging:
-
-```
-fantaco-customer-service-agentic-user<N>...    REST backends (UI at /customers/index.html)
-fantaco-product-service-agentic-user<N>...     (/catalog/index.html)
-fantaco-sales-order-service-agentic-user<N>... (/orders/index.html)
-mcp-customer-route-agentic-user<N>...          MCP servers — a plain GET on /mcp
-mcp-product-route-agentic-user<N>...           returns 406, and 406 means UP
-mcp-sales-order-route-agentic-user<N>...
-openshell-console                              the seat itself (claw-4fb90-user<N>)
-```
-
-## Checking it is actually working
-
-The one command that matters — it proves function, not just Argo green:
-
-```bash
-SEATS=150 ../install-gitops.sh --verify
-```
-
-It checks Applications, sandboxes Ready, console proxies, per-seat MaaS keys,
-a real inference through the gateway, the log collector, the Limitador scrape
+Checks Applications, sandboxes Ready, console proxies, per-seat MaaS keys, a
+real inference through the gateway, the log collector, the Limitador scrape
 label, the broker pool and RHCL stability. **Argo reading green is not
-evidence** — on this cluster 618 Applications were green while the broker pool
+evidence** — on rosa-jm92h, 618 Applications were green while the broker pool
 held 0 seats and every attendee URL was dead.
 
-Spot-check a seat by hand:
+## Things that are true on every cluster
 
-```bash
-K=$(oc get secret maas-api-key -n agentic-user1 -o jsonpath='{.data.api-key}' | base64 -d)
-curl -s https://maas.apps.rosa.rosa-jm92h.8yvu.p3.openshiftapps.com/v1/chat/completions \
-  -H "Authorization: Bearer $K" -H 'Content-Type: application/json' \
-  -d '{"model":"amazon-ergo-a55b","messages":[{"role":"user","content":"say ready"}],"max_tokens":512}'
-```
-
-**`max_tokens` must be generous.** `amazon-ergo-a55b` is a reasoning model and
-bills its thinking to `completion_tokens` before any content exists, so a small
-budget returns HTTP 200, `finish_reason: "length"` and an **empty string**. 5
-and 20 give nothing; 512 answers.
-
-## Known quirks on this cluster
-
-- **MaaS key budget is $100**, no expiry, no rate limit, scoped to
-  `amazon-ergo-a55b` only. Check spend against
-  `https://maas-rhdp.apps.maas.redhatworkshops.io/key/info` with the upstream
-  key from `.env` as a bearer token.
-- **`.env` still carries `LLM_MODEL_NAME=qwen3-235b-a22b`**, which is stale and
-  not what the chart uses. `MAAS_MODEL` is the real one.
-- **First sync of the MLflow Application fails** with
-  `ComparisonError: DeadlineExceeded` and sits Unknown/Healthy. It sources a
-  1.5 GB monorepo to render an 80 KB chart; the repo-server cache warms and it
-  resolves itself. Do not "fix" it.
-- **`broker` goes Degraded mid-install** while the Tekton build produces its
-  image. Recovers on image-pull backoff.
+- **Seat login** is `agentic-user<N>` via the **`seats`** identity provider,
+  not the admin one. The password is derived, never stored:
+  `printf '%s-seats-v1' "$GUID" | shasum -a 256 | cut -c1-12`. The chart
+  derives it identically, which is how `seat-keys` logs in as each seat.
+- **Broker `/admin/*` is 403 from outside**, by design. `/status?key=…` is an
+  HTML dashboard and `/status/api?key=…` is the JSON. To clear assignments
+  between rehearsals without changing the audience code (so the QR survives):
+  ```bash
+  POD=$(oc get pods -n session-broker --no-headers \
+         | awk '/^session-broker-[a-z0-9]+-/ && $3=="Running"{print $1; exit}')
+  oc exec -n session-broker "$POD" -- \
+    sh -c 'curl -s -X POST "http://localhost:3000/admin/reset?key=$BROKER_STATUS_KEY"'
+  ```
+- **A plain GET on an MCP route returns 406.** That means UP.
+- **`max_tokens` must be generous on a reasoning model.** `amazon-ergo-a55b`
+  bills its thinking to `completion_tokens` before any content exists, so a
+  small budget returns HTTP 200, `finish_reason: "length"` and an **empty
+  string**. 5 and 20 give nothing; 512 answers. Smoke tests that only read the
+  status code pass while printing nothing.
+- **`.env` can carry a stale `LLM_MODEL_NAME`.** `MAAS_MODEL` is the value
+  handed to the chart and the one the RHDP key actually serves; prefer it.
+- **MLflow's first sync fails** with `ComparisonError: DeadlineExceeded` and
+  sits Unknown/Healthy — it clones a 1.5 GB monorepo to render an 80 KB chart.
+  The repo-server cache warms and it resolves itself. Do not "fix" it.
+- **`broker` goes Degraded mid-install** while Tekton builds its image, then
+  recovers on image-pull backoff.
