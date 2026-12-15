@@ -3,6 +3,7 @@ observability:
   retentionDays: 3
   mlflowStandalone: true
   mlflowRhoai: true
+
   # What makes the MaaS usage dashboards non-empty. See
   # templates/maas-usage-metrics-job.yaml for why two switches AND a label
   # are all required, and why a healthy monitoring stack proves nothing.
@@ -27,7 +28,6 @@ observability:
       - "servicemonitor:authorino-operator-monitor:openshift-operators"
       - "servicemonitor:limitador-metrics:redhat-ods-monitoring"
 
-
   loki:
     enabled: true
     namespace: "openshift-logging"
@@ -40,6 +40,11 @@ observability:
     #     -o jsonpath='{.status.defaultChannel}'
     channel: "stable-6.7"
     obcName: "loki-bucket"
+    # Creates the console "Logs" tab (UIPlugin type: Logging). Without it
+    # the LokiStack is Ready and queryable but no tab appears.
+    uiPlugin: true
+    stackName: "logging-loki"
+    logsLimit: 50
     # Must name a bucket provisioner that EXISTS on the cluster.
     # openshift-storage.noobaa.io is what an AgnosticV/RHDP ODF install
     # provides, and is the right default because components.odfMcg is now
@@ -65,11 +70,6 @@ observability:
     # the cluster default, and a wrong-but-overridable value beats a hard
     # failure on the platform these charts actually target.
     storageClassName: "ocs-external-storagecluster-ceph-rbd"
-    # Creates the console "Logs" tab (UIPlugin type: Logging). Without it
-    # the LokiStack is Ready and queryable but no tab appears.
-    uiPlugin: true
-    stackName: "logging-loki"
-    logsLimit: 50
 
   # ── Collection. The half that was never here. ──────────────────────────
   #

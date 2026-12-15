@@ -175,7 +175,32 @@ openshell:
   # supervisor at 26Mi, so this is ~4x observed and 2x the operator's
   # reservation, under its 4Gi ceiling. Memory was never the blocker: it fit on
   # 3 of 5 nodes while CPU fit on none.
-  sandboxCpu: "1"
+  # 250m, LOWERED FROM 1 CORE, and the measurement is what changed -- not an
+  # opinion about safety.
+  #
+  # At 1 core this was the single largest per-tenant cost on the cluster: two
+  # thirds of the 1.48 cores a tenant needs. On cluster-gx496 (10 tenants,
+  # 5 nodes, 61.5 allocatable cores) ten sandboxes reserved ten cores, the
+  # cluster sat at 96% CPU requested, and four tenants could not schedule:
+  #   0/5 nodes are available: 5 Insufficient cpu
+  # Aggregate headroom is not the whole story either -- the reservation has to
+  # fit on ONE node, so at 96% every node had ~0.5 cores free and no node
+  # could take a whole core.
+  #
+  # MEASURED USE IS 6m. Six. Read off six running sandboxes with `oc adm top`
+  # (39m total), and the paragraph below already said a claw measures 6m
+  # serving its Console. 250m is 40x that, and still 2.5x the reservation the
+  # claw-operator used for the thing this replaces (100m).
+  #
+  # IT IS A CEILING AS WELL AS A RESERVATION -- the OpenShell CRD sets
+  # requests == limits from this one number, so a sandbox cannot burst above
+  # it. That is the real risk and the reason not to go lower: a turn that
+  # needs more CPU gets throttled rather than scheduled elsewhere. 40x
+  # observed is the margin chosen for that, not for scheduling.
+  #
+  # At 15 tenants this is the difference between 96% and 78% of a stock
+  # 5-node RHDP cluster.
+  sandboxCpu: "250m"
   sandboxMemory: "1536Mi"
   # KEPT UNDER 19 CHARACTERS DELIBERATELY. The documented 19-char cap is on the
   # WORKSPACE name, not on these -- upstream states it on `workspace create
