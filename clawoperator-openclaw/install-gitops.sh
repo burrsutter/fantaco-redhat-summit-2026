@@ -294,11 +294,20 @@ seat_identities() {
   pw=$(seat_password)
   file="$SCRIPT_DIR/.state/$GUID/seats.htpasswd"
 
+  # ORDER MATTERS, and getting it wrong disables this on a fresh clone. The
+  # .gitignore entry is `clawoperator-openclaw/.state/` WITH a trailing slash
+  # -- a directory-only pattern -- and `git check-ignore` does not match a
+  # path that does not exist as a directory yet. Checking before creating
+  # therefore refuses on every clone that has never run this, and passes only
+  # on one where some earlier run happened to leave .state behind. Create,
+  # then check: the check still does its job, because a .state that is NOT
+  # ignored will not start matching just because it exists.
+  mkdir -p "$(dirname "$file")"
+  chmod 700 "$SCRIPT_DIR/.state" "$(dirname "$file")"
   if ! git -C "$SCRIPT_DIR" check-ignore -q "$SCRIPT_DIR/.state" 2>/dev/null; then
     fail ".state is not gitignored; refusing to write credentials there"
     return 1
   fi
-  mkdir -p "$(dirname "$file")"; chmod 700 "$(dirname "$file")"
 
   # htpasswd, not a hand-rolled hash: OpenShift's provider is particular about
   # the format and bcrypt is not in the python standard library. Fail loudly
@@ -321,7 +330,15 @@ seat_identities() {
     return 0
   fi
 
-  local cluster; cluster="${ROSA_CLUSTER:-$GUID}"
+  # THE ROSA CLUSTER NAME IS NOT THE GUID, and defaulting it to the guid
+  # prints a command that looks right and fails: on rosa-jm92h the guid is
+  # jm92h but `rosa` only knows the cluster as rosa-jm92h, so the suggested
+  # line below came back "There is no cluster with identifier 'jm92h'".
+  # The apps domain carries the real name -- apps.rosa.<cluster>.<base> on
+  # ROSA -- so read it from there and keep the guid only as a last resort.
+  local cluster
+  cluster="${ROSA_CLUSTER:-$(echo "$APPS_DOMAIN" | sed -n 's/^apps\.rosa\.\([a-z0-9-]*\)\..*/\1/p')}"
+  cluster="${cluster:-$GUID}"
   if command -v rosa >/dev/null && rosa whoami >/dev/null 2>&1; then
     if rosa list idp --cluster="$cluster" 2>/dev/null | grep -q '^seats'; then
       ok "IdP 'seats' already exists on $cluster"
