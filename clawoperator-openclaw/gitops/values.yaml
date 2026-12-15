@@ -376,6 +376,30 @@ maas:
       contextWindow: 262144
       contextTokens: 200000
       maxTokens: 16384
+    # amazon-ergo-a55b. Read off the gateway's own /v1/model/info, which is
+    # the only authoritative source for these:
+    #   max_input_tokens 1048576, max_output_tokens 131072,
+    #   provider bedrock_converse, supports_function_calling true,
+    #   supports_reasoning TRUE, supports_vision false
+    #
+    # DELIBERATELY NOT THE MODEL'S MAXIMUM. A 1M context is a performance
+    # decision, not free headroom -- every turn is two LLM calls and context
+    # size is the only lever the demo has over turn latency. These are the
+    # qwen numbers, proven at 100 seats and four times inside what this model
+    # will accept. Raise them on purpose, with a measurement, not because the
+    # model allows it.
+    #
+    # IT IS A REASONING MODEL, which is the thing that will surprise someone.
+    # Responses carry thinking_blocks (type redacted_thinking) and the
+    # thinking is billed to completion_tokens BEFORE any content: measured,
+    # max_tokens 20 returned finish_reason "length" and an EMPTY content
+    # string, while max_tokens 2048 returned "OK" for 37 completion tokens.
+    # Anything asking this model for a short answer needs a budget in the
+    # hundreds, not in single digits.
+    amazon-ergo-a55b:
+      contextWindow: 262144
+      contextTokens: 200000
+      maxTokens: 16384
     qwen3-235b-bedrock:
       contextWindow: 262144
       contextTokens: 200000
