@@ -1,0 +1,60 @@
+{{/*
+The resource that makes the hook fire at all.
+
+Identical in purpose to components/seat-keys/templates/anchor-configmap.yaml,
+and here for the same reason that one exists: a PostSync hook runs when a
+sync happens, and Argo does not count hook resources as managed resources.
+A chart that is ONLY hooks therefore has zero resources, is trivially
+Synced, never performs a sync operation, and its PostSync hook never runs.
+
+broker-refresh was entirely hooks -- ServiceAccount, ClusterRole,
+ClusterRoleBinding and Job -- so it did exactly that. Measured on
+rosa-jm92h 2026-12-15, a 150-seat ROSA HCP install: the Application sat
+Synced/Healthy with `operationState.phase: None` through the whole install,
+the hook never ran, cm/broker-routes was never created, the broker pool
+held 0 of 150 seats and every attendee URL was dead -- behind 618
+Applications all reading green. Nothing anywhere went red.
+
+THE CHECKSUM IS THE HALF THAT KEEPS IT WORKING. Giving the Application a
+static resource fixes only the FIRST install: once the ConfigMap exists
+unchanged there is no diff, so no sync, so no re-run. The route list,
+however, changes whenever seats do. Hashing the inputs the hook actually
+reads means adding or removing seats produces a diff, a sync, and
+therefore a re-registration. Without it you could change seats.count and
+the pool would quietly keep serving the old list.
+
+It is also the record of what the pool was last registered against, which
+is worth having when an attendee URL hands out a seat that no longer
+exists and nobody remembers what the broker was told.
+*/}}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: broker-refresh-state
+  namespace: {{ .Values.broker.namespace }}
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+  annotations:
+    openclaw.dev/hook-config: {{ printf "%v|%v|%v|%v|%v|%v"
+        .Values.seats.count
+        .Values.broker.namespace
+        .Values.broker.deployment
+        .Values.broker.audienceRouteName
+        .Values.broker.sandboxRouteName
+        .Values.broker.sandboxTokenSecret
+      | sha256sum | trunc 16 }}
+data:
+  seatCount: {{ .Values.seats.count | quote }}
+  brokerNamespace: {{ .Values.broker.namespace | quote }}
+  brokerDeployment: {{ .Values.broker.deployment | quote }}
+  audienceRouteName: {{ .Values.broker.audienceRouteName | quote }}
+  sandboxRouteName: {{ .Values.broker.sandboxRouteName | quote }}
+  sandboxTokenSecret: {{ .Values.broker.sandboxTokenSecret | quote }}
+  waitPolls: {{ .Values.broker.waitPolls | quote }}
+  note: |
+    The pool itself is never recorded here -- it is runtime state inside
+    the broker's own database, and the broker's stats.audience_id is
+    authoritative. This is the configuration the broker-refresh hook last
+    registered against. cm/broker-routes, in this same namespace, is the
+    route list the hook wrote.
