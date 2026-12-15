@@ -83,6 +83,27 @@ if [ "${SC:-0}" -eq 0 ]; then ok "no stale hook Jobs"; else
   fi
 fi
 
+# A FORCED SYNC, NOT A REFRESH, AND NOT AN APPLICATION DELETE.
+#
+# The sandbox is built by a PostSync HOOK, and it is not an Argo resource --
+# so Argo has no idea it is missing. Every cheaper thing fails for that one
+# reason:
+#
+#   refresh=hard   recomputes the diff. There is no diff: every RESOURCE
+#                  still matches git. Nothing runs.
+#   delete the App and let the parent recreate it   the new Application comes
+#                  up Synced/Healthy with phase: None -- Argo compares, finds
+#                  nothing to do, and never syncs, so the hook never fires.
+#                  Thirty green Applications, zero agents.
+#
+# Only an explicit operation with syncStrategy.hook makes Argo run the hooks
+# against resources that already match. Measured on rzb4m: refresh and
+# recreate both left 0/30 sandboxes; forcing the operation produced hook
+# Jobs within seconds.
+#
+# It can still park at "waiting for healthy state of ..." if the tenant's
+# console proxy has not come back yet -- that is a wave gate, not a failure.
+# Give the cluster a few minutes after a restart before running this.
 echo "── re-trigger the per-tenant syncs ────────────────"
 # PER-TENANT ONLY. `/openshell$/` also matches bootstrap-infra-openshell,
 # which is the GATEWAY chart -- force-syncing that rolls the StatefulSet
@@ -95,7 +116,7 @@ AC=$(echo "$APPS" | grep -c . || true)
 if [ "$MODE" = repair ] && [ "${AC:-0}" -gt 0 ]; then
   for a in $APPS; do
     oc patch application "$a" -n openshift-gitops --type=merge \
-      -p '{"operation":{"initiatedBy":{"username":"restart-recover"},"sync":{"revision":"main","syncStrategy":{"hook":{}}}}}' >/dev/null 2>&1
+      -p '{"operation":{"initiatedBy":{"username":"restart-recover"},"sync":{"syncStrategy":{"hook":{}}}}}' >/dev/null 2>&1
   done
   ok "re-triggered $AC openshell Application(s)"
 else
