@@ -32,6 +32,12 @@ set -uo pipefail
 MODE="${1:-repair}"
 OS_NS="${OPENSHELL_NS:-openshell}"
 BK_NS="${BROKER_NS:-session-broker}"
+# In-cluster gateway endpoint. Every `openshell` call below runs inside the
+# openshell-tools pod, so this is a Service URL, not a Route. It was referenced
+# but never assigned before, which under `set -u` killed the script on the
+# first sandbox call -- the recovery path had therefore never run end to end.
+GW="${OPENSHELL_GATEWAY_URL:-http://openshell.${OS_NS}.svc.cluster.local:8080}"
+CONSOLE_SERVICE="${CONSOLE_SERVICE:-ui}"
 G=$'\033[0;32m'; R=$'\033[0;31m'; Y=$'\033[0;33m'; D=$'\033[2m'; N=$'\033[0m'
 ok(){ echo "  ${G}✓${N} $*"; }; bad(){ echo "  ${R}✗${N} $*"; }; warn(){ echo "  ${Y}!${N} $*"; }
 oc whoami >/dev/null 2>&1 || { echo "not logged in" >&2; exit 1; }
@@ -61,7 +67,13 @@ TOOLS=$(oc get pods -n "$OS_NS" --no-headers 2>/dev/null | awk '/openshell-tools
 if [ -z "$TOOLS" ]; then bad "no openshell-tools pod; cannot reach the gateway CLI"; else
   STOPPED=$(oc exec -n "$OS_NS" "$TOOLS" -c tools -- sh -c \
     "export OPENSHELL_GATEWAY_URL=$GW; for w in \$(openshell workspace list 2>/dev/null | tail -n +2 | awk '/claws|agentic/{print \$1}'); do \
-       openshell sandbox list --workspace \$w 2>/dev/null | tail -n +2 | awk -v w=\$w '\$2!=\"Ready\"{print w}'; done" 2>/dev/null | sort -u)
+       openshell sandbox list --workspace \$w 2>/dev/null | tail -n +2 | awk -v w=\$w '\$NF!=\"Ready\"{print w}'; done" 2>/dev/null | sort -u)
+  # \$NF, NOT \$2. The columns are NAME CREATED PHASE and CREATED is
+  # "2026-12-15 10:28:01" -- a space, so awk sees four fields and the phase is
+  # \$4. Testing \$2 compared the DATE to "Ready", which is never equal, so
+  # every sandbox always looked broken and a --check on a perfectly healthy
+  # fleet reported "30 sandbox(es) not Ready". In repair mode that restarts
+  # all 30 working sandboxes, which is worse than the outage it is fixing.
   SC=$(echo "$STOPPED" | grep -c . || true)
   if [ "${SC:-0}" -eq 0 ]; then ok "every sandbox the gateway knows is Ready"; else
     warn "$SC sandbox(es) not Ready"
@@ -71,7 +83,91 @@ if [ -z "$TOOLS" ]; then bad "no openshell-tools pod; cannot reach the gateway C
           "export OPENSHELL_GATEWAY_URL=$GW; openshell sandbox start --workspace $w claw" >/dev/null 2>&1
       done
       ok "started $SC sandbox(es) -- workspaces preserved"
+
+      # DO NOT TRUST THE COUNTER ABOVE. `openshell sandbox start` returns
+      # success as soon as the pod is created, and a sandbox that is about to
+      # be OOMKilled reports started just like a healthy one. On 2026-12-15
+      # this printed "started=30 failed=0" while all 30 were dying seconds
+      # later. Ask Kubernetes what actually happened.
+      sleep 90
+      OOM=$(oc get pods -n "$OS_NS" -o json 2>/dev/null | python3 -c '
+import sys,json
+out=[]
+for p in json.load(sys.stdin).get("items",[]):
+    for s in p.get("status",{}).get("containerStatuses",[]):
+        for st in (s.get("state",{}),s.get("lastState",{})):
+            if st.get("terminated",{}).get("reason")=="OOMKilled":
+                out.append(p["metadata"]["name"]); break
+print("\n".join(sorted(set(out))))' 2>/dev/null)
+      OC_=$(echo "$OOM" | grep -c . || true)
+      if [ "${OC_:-0}" -gt 0 ]; then
+        bad "$OC_ sandbox(es) OOMKilled after starting -- the start DID work and the kernel undid it"
+        echo "$OOM" | sed 's/^/      /'
+        # THE MEMORY LIMIT IS TOO LOW. This is the one failure whose symptoms
+        # name everything except the cause. The gateway reports it as
+        #   WARN sandbox-runtime supervisor is unavailable; suspending workload
+        # the CR lands at operatingMode: Suspended, and the attendee sees
+        # "Sandbox is not ready". Nothing says memory. Check the container's
+        # lastState for exit code 137 before believing the gateway log.
+        #
+        # 768Mi OOMKills `openclaw gateway` at about 80s into a cold start;
+        # 2Gi survives and the same pod then settles near 285Mi. Steady-state
+        # readings are NOT a safe basis for this limit -- see
+        # components/openshell-tenant/values.yaml.
+        warn "raise openshell.sandboxMemory (2Gi is verified) and re-run; starting them again will not help"
+      else
+        ok "no OOMKills after start"
+      fi
     fi
+  fi
+fi
+
+echo "── exposed console services ───────────────────────"
+# A SANDBOX CAN BE PERFECTLY HEALTHY AND STILL SERVE 404. The gateway routes
+# the Console Route to <ws>--claw--<service>.openshell.localhost, and that
+# mapping is a gateway object created by `openshell service expose` in the
+# provisioning hook -- it is NOT part of the Sandbox CR and not implied by the
+# sandbox running. On rzb4m two tenants came back from a restart Ready, with
+# openclaw listening on 127.0.0.1:18789, and no exposed service at all:
+#
+#   DENIED GET http://user-6c7rv-claws--claw--ui.openshell.localhost:8080/
+#          [reason:service endpoint not found]
+#
+# Note the reason. "service endpoint not found" (404) is a DIFFERENT fault
+# from "sandbox not ready" (the OOM case above), and `sandbox start` and
+# `sandbox stop`+`start` both leave it untouched -- stop/start was measured
+# NOT to drop the service, so a cycle is not a repair. Re-exposing is.
+# Why those two lost it is not understood; this check is cheap, so it runs
+# every time rather than waiting for the explanation.
+if [ -n "${TOOLS:-}" ]; then
+  WSS=$(oc exec -n "$OS_NS" "$TOOLS" -c tools -- sh -c \
+    "export OPENSHELL_GATEWAY_URL=$GW; openshell workspace list 2>/dev/null | tail -n +2 | awk '/claws|agentic/{print \$1}'" 2>/dev/null)
+  miss=0; fixed=0
+  for w in $WSS; do
+    if oc exec -n "$OS_NS" "$TOOLS" -c tools -- sh -c \
+         "export OPENSHELL_GATEWAY_URL=$GW; openshell service list --workspace $w claw 2>/dev/null" \
+         | grep -qw "$CONSOLE_SERVICE"; then continue; fi
+    miss=$((miss+1))
+    if [ "$MODE" = repair ]; then
+      # Same delete-then-expose the hook uses: `expose` on an existing name is
+      # an error, and the name must match console.serviceName exactly or nginx
+      # rewrites the Host to something the gateway will not answer to.
+      # bearer-passthrough, not strip: the Control UI sends the gateway token
+      # as a bearer and `strip` would make every request look unauthenticated.
+      oc exec -n "$OS_NS" "$TOOLS" -c tools -- sh -c \
+        "export OPENSHELL_GATEWAY_URL=$GW; openshell service delete --workspace $w claw $CONSOLE_SERVICE" >/dev/null 2>&1
+      if oc exec -n "$OS_NS" "$TOOLS" -c tools -- sh -c \
+           "export OPENSHELL_GATEWAY_URL=$GW; openshell service expose --workspace $w claw 18789 $CONSOLE_SERVICE --authorization-mode bearer-passthrough" >/dev/null 2>&1; then
+        fixed=$((fixed+1))
+      else
+        bad "$w: could not expose 18789 as $CONSOLE_SERVICE"
+      fi
+    else
+      warn "$w: no exposed service named $CONSOLE_SERVICE -- its Console Route will 404"
+    fi
+  done
+  if [ "$miss" -eq 0 ]; then ok "every sandbox exposes $CONSOLE_SERVICE"
+  elif [ "$MODE" = repair ]; then ok "re-exposed $CONSOLE_SERVICE on $fixed of $miss sandbox(es)"
   fi
 fi
 
@@ -160,6 +256,22 @@ if [ -z "$POD1" ]; then bad "no broker pod"; else
     fi
   fi
 fi
+
+echo
+# CHECK THE SEATS, NOT THE CONTROL PLANE. Every layer above lies in a
+# different direction: the start CLI reports success for pods the kernel is
+# about to kill, the Sandbox CR reports Ready while the gateway has no route
+# to it, and Argo reports Healthy for both. An HTTP 200 on the attendee's own
+# Route is the only check that crosses all of them. On rzb4m the fleet read
+# 30/30 Ready while two seats served 404.
+echo "── attendee routes ────────────────────────────────"
+ok_=0; bad_=0
+for h in $(oc get routes -A --no-headers 2>/dev/null | awk '$3 ~ /^claw-user/{print $3}' | sort -u); do
+  c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "https://$h/" 2>/dev/null)
+  if [ "$c" = "200" ]; then ok_=$((ok_+1)); else bad_=$((bad_+1)); bad "$c  $h"; fi
+done
+if [ "$bad_" -eq 0 ]; then ok "all $ok_ attendee route(s) return 200"
+else warn "$ok_ serving, $bad_ not -- 404 means the exposed service, 502/503 means the sandbox"; fi
 
 echo
 echo "${D}Then confirm with:  ./demo-flow-test-sandboxed.sh${N}"
