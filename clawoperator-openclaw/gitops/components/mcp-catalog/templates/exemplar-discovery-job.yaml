@@ -106,8 +106,15 @@ spec:
 
               # Leave a good target alone. Re-pointing a working catalog on
               # every sync would churn it for no reason.
+              # `|| true` IS LOAD-BEARING, and leaving it off broke this hook
+              # on the one cluster state it exists for. Under
+              # `set -euo pipefail` a pipeline whose FIRST command fails takes
+              # the whole script with it -- and `oc get cm` fails whenever the
+              # ConfigMap is absent, which is every first install. The job died
+              # before reading a single namespace, three times over, then hit
+              # its backoff limit. Measured on cluster-rzb4m.
               CUR=$(oc get cm "$CM" -n "$DASH" -o jsonpath='{.data.FantaCo-Customer}' 2>/dev/null \
-                      | sed -n 's|.*mcp-customer-service\.\([a-z0-9-]*\)\.svc.*|\1|p' | head -1)
+                      | sed -n 's|.*mcp-customer-service\.\([a-z0-9-]*\)\.svc.*|\1|p' | head -1 || true)
               if [ -n "${CUR:-}" ] && has_all_three "$CUR"; then
                 echo "catalog already points at $CUR, which still has all three Services"
                 exit 0
@@ -117,7 +124,11 @@ spec:
               # Deterministic: sorted, so repeated runs on an unchanged
               # cluster pick the same tenant and the ConfigMap stops moving.
               NS=""
-              for n in $(oc get ns -l "$LABEL" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null | sort); do
+              # Same reason. Note the label also matches PLATFORM namespaces
+              # -- mlflow, openshell, session-broker and openclaw-tracing all
+              # carry it -- so has_all_three() is what separates a tenant from
+              # them, not the selector.
+              for n in $(oc get ns -l "$LABEL" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null | sort || true); do
                 if has_all_three "$n"; then NS="$n"; break; fi
               done
 
