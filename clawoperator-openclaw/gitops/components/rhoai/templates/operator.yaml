@@ -28,5 +28,5 @@ spec:
   channel: {{ .Values.rhoai.channel }}
   source: redhat-operators
   sourceNamespace: openshift-marketplace
-  installPlanApproval: Automatic
+  installPlanApproval: {{ .Values.rhoai.installPlanApproval | default "Automatic" }}
 {{- end }}

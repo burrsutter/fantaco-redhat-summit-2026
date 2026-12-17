@@ -527,15 +527,32 @@ except Exception: print("")' "$body" 2>/dev/null || true)
     # a hash of the guid, and a second implementation of that derivation is
     # one more thing that can disagree with the chart. The seat hostnames are
     # claw-<code>-user<N>, so any one of them carries the answer.
-    local host code broker
+    # BOTH LINKS, FROM THE CLUSTER, because on a GitOps install this script is
+    # the only thing a presenter has to run. demo-urls.sh is the scripts-path
+    # tool: it reads the audience code and status key out of
+    # .state/<guid>/broker.env, a file update-broker-ocp.sh writes and that a
+    # GitOps install never creates -- the broker-refresh hook registers the
+    # pool from inside the cluster instead. Sending someone to that script for
+    # the links they need on stage is how you end up with no QR code five
+    # minutes before a demo.
+    local host code broker statuskey
     host=$(oc get route -A -o jsonpath='{range .items[*]}{.spec.host}{"\n"}{end}' 2>/dev/null \
             | grep -m1 '^claw-[a-z0-9]*-user' || true)
     code=$(echo "$host" | sed -n 's/^claw-\([a-z0-9]*\)-user.*/\1/p')
     broker=$(oc get route session-broker -n session-broker -o jsonpath='{.spec.host}' 2>/dev/null || true)
+    statuskey=$(oc get secret session-broker-status -n session-broker \
+                  -o jsonpath='{.data.status-key}' 2>/dev/null | base64 -d 2>/dev/null || true)
     if [[ -n "$broker" && -n "$code" ]]; then
-      note "attendee URL:  https://${broker}/${code}"
+      note "attendee URL:   https://${broker}/${code}"
+      note "                (each visit assigns a seat -- to test, use"
+      note "                 https://claw-${code}-user1.${APPS_DOMAIN} instead)"
     else
-      note "attendee URL:  run demo-urls.sh (broker route or audience code not found)"
+      note "attendee URL:   broker route or audience code not found"
+    fi
+    if [[ -n "$broker" && -n "$statuskey" ]]; then
+      note "presenter URL:  https://${broker}/status?key=${statuskey}"
+    else
+      note "presenter URL:  secret/session-broker-status not readable"
     fi
     return 0
   fi
