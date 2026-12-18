@@ -59,6 +59,11 @@ rules:
   - apiGroups: ["apps"]
     resources: ["deployments"]
     verbs: ["get", "list", "patch"]
+  # The RHOAI observability collector is an OpenTelemetryCollector CR, not a
+  # Deployment -- see the second half of the Job below.
+  - apiGroups: ["opentelemetry.io"]
+    resources: ["opentelemetrycollectors"]
+    verbs: ["get", "list", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -152,6 +157,56 @@ spec:
               else
                 echo "WARNING: patch did not stick (now ${NOW:-unset}) -- the operator may own this field"
               fi
+
+              {{- if .Values.rhoai.collectorResources.enabled }}
+
+              # ── RHOAI observability collector ──────────────────────────
+              # THE SAME 256Mi MISTAKE, ONE LAYER OVER. data-science-collector
+              # scrapes one openshell-console-proxy target PER SEAT, so its
+              # memory scales with the fleet while the shipped limit does not.
+              # On rosa-jm92h both replicas sat in CrashLoopBackOff for three
+              # days -- exitCode 137, 681 and 677 restarts -- and because that
+              # collector is the only thing feeding RHOAI's metrics AND traces,
+              # the entire observability section was empty with nothing in it
+              # saying why. The demo ran with no metrics recorded.
+              #
+              # IT IS A CR, NOT A DEPLOYMENT. Pod <- StatefulSet <-
+              # OpenTelemetryCollector <- Monitoring/default-monitoring. The
+              # Monitoring CR exposes only collectorReplicas -- no resources
+              # knob at any level -- so patch the OpenTelemetryCollector and
+              # let the operator roll the StatefulSet. Measured: RHOAI does not
+              # revert it, and the StatefulSet picked it up within seconds.
+              COL_NS={{ .Values.rhoai.collectorResources.namespace | quote }}
+              COL={{ .Values.rhoai.collectorResources.name | quote }}
+              COL_MEM={{ .Values.rhoai.collectorResources.memoryLimit | quote }}
+              COL_REQ={{ .Values.rhoai.collectorResources.memoryRequest | quote }}
+              COL_CPU={{ .Values.rhoai.collectorResources.cpuLimit | quote }}
+
+              for i in $(seq 1 60); do
+                oc get opentelemetrycollector "$COL" -n "$COL_NS" >/dev/null 2>&1 && break
+                [ "$i" = 60 ] && { echo "otelcol/$COL never appeared in $COL_NS"; exit 0; }
+                sleep 10
+              done
+
+              CUR=$(oc get opentelemetrycollector "$COL" -n "$COL_NS" \
+                      -o jsonpath='{.spec.resources.limits.memory}' 2>/dev/null || true)
+              echo "collector limits.memory=${CUR:-unset}  want=$COL_MEM"
+              C=$(tobytes "${CUR:-0}"); W=$(tobytes "$COL_MEM")
+              if [ "$C" -ge "$W" ] 2>/dev/null; then
+                echo "collector already at or above $COL_MEM -- nothing to do"
+              else
+                oc patch opentelemetrycollector "$COL" -n "$COL_NS" --type merge -p \
+                  "{\"spec\":{\"resources\":{\"limits\":{\"cpu\":\"$COL_CPU\",\"memory\":\"$COL_MEM\"},\"requests\":{\"memory\":\"$COL_REQ\"}}}}" \
+                    && echo "patched $COL to limits.memory=$COL_MEM" \
+                    || echo "WARNING: collector patch failed"
+                sleep 10
+                NOW=$(oc get opentelemetrycollector "$COL" -n "$COL_NS" \
+                        -o jsonpath='{.spec.resources.limits.memory}' 2>/dev/null || true)
+                [ "$NOW" = "$COL_MEM" ] \
+                  && echo "verified: collector limits.memory=$NOW" \
+                  || echo "WARNING: collector patch did not stick (now ${NOW:-unset})"
+              fi
+              {{- end }}
           resources:
             requests: {cpu: 10m, memory: 64Mi}
             limits: {cpu: 500m, memory: 256Mi}

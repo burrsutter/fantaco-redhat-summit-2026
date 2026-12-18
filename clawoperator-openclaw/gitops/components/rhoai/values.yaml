@@ -24,6 +24,18 @@ rhoai:
     deployment: "ai-gateway-controller"
     memoryLimit: "2Gi"
     memoryRequest: "512Mi"
+  # RHOAI observability collector. Same 256Mi mistake as the gateway: it
+  # scrapes one target per seat, so memory scales with the fleet. Both
+  # replicas CrashLoopBackOff-ed for three days on rosa-jm92h (681/677
+  # restarts, exitCode 137) and RHOAI observability was empty the whole
+  # time -- it is the only feed for metrics AND traces.
+  collectorResources:
+    enabled: true
+    name: "data-science-collector"
+    namespace: "redhat-ods-monitoring"
+    memoryLimit: "4Gi"
+    memoryRequest: "1Gi"
+    cpuLimit: "2"
 
   # AUTOMATIC IS HOW 3.6.0 ARRIVED UNANNOUNCED. Leave Automatic for a first
   # install -- Manual would stall it waiting for an approval nobody is there
