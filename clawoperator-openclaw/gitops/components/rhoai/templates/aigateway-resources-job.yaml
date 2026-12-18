@@ -117,10 +117,11 @@ spec:
               # fail: on a cold install the operator is still coming up.
               for i in $(seq 1 60); do
                 oc get deploy "$DEP" -n "$NS" >/dev/null 2>&1 && break
-                [ "$i" = 60 ] && { echo "deploy/$DEP never appeared in $NS after 10m"; exit 0; }
+                [ "$i" = 60 ] && { echo "deploy/$DEP never appeared in $NS after 10m"; DEP=""; break; }
                 sleep 10
               done
 
+              if [ -n "$DEP" ]; then
               CUR=$(oc get deploy "$DEP" -n "$NS" \
                       -o jsonpath='{.spec.template.spec.containers[0].resources.limits.memory}' 2>/dev/null || true)
               echo "current limits.memory=${CUR:-unset}  want=$WANT_MEM"
@@ -136,11 +137,17 @@ spec:
                   *) echo "$1";;
                 esac
               }
+              # NO `exit 0` ANYWHERE IN THIS SECTION. The collector block below
+              # is part of the same Job, and an early exit here skips it. That
+              # is not hypothetical: on cluster-d6shc the gateway was already
+              # 2Gi from an earlier release, this printed "nothing to do",
+              # exited, and the collector stayed at 256Mi -- so the fix could
+              # only ever have worked on a cluster that did not already have
+              # the previous one. Skip the section, do not leave the script.
               C=$(tobytes "${CUR:-0}"); W=$(tobytes "$WANT_MEM")
               if [ "$C" -ge "$W" ] 2>/dev/null; then
                 echo "already at or above $WANT_MEM -- nothing to do"
-                exit 0
-              fi
+              else
 
               oc patch deploy "$DEP" -n "$NS" --type strategic -p \
                 "{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"manager\",\"resources\":{\"limits\":{\"memory\":\"$WANT_MEM\"},\"requests\":{\"memory\":\"$WANT_REQ\"}}}]}}}}" \
@@ -157,6 +164,8 @@ spec:
               else
                 echo "WARNING: patch did not stick (now ${NOW:-unset}) -- the operator may own this field"
               fi
+              fi            # end: gateway already-sized else-branch
+              fi            # end: gateway section guard (DEP found)
 
               {{- if .Values.rhoai.collectorResources.enabled }}
 
