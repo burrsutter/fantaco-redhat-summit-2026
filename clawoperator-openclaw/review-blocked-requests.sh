@@ -103,13 +103,58 @@ fi
 MULTI_CLUSTER=false
 [[ ${#CLUSTER_ENTRIES[@]} -gt 1 ]] && MULTI_CLUSTER=true
 
-# Build LogQL query
-if [[ -n "$NS_FILTER" ]]; then
-  # Support shorthand: "user2" → "agentic-user2"
-  [[ "$NS_FILTER" != agentic-* ]] && NS_FILTER="agentic-${NS_FILTER}"
-  QUERY="{k8s_container_name=\"proxy\", k8s_namespace_name=\"${NS_FILTER}\"} |~ \"blocked\""
+# ── Which topology, and therefore which query ───────────────────────
+# THE OLD QUERY FINDS NOTHING ON A SANDBOXED FLEET, and says so in green.
+# It looked for {k8s_container_name="proxy"} |~ "blocked" -- the claw-proxy
+# sidecar of the OPERATOR path. A sandboxed (OpenShell) seat has no such
+# container: the agent runs in an openshell Sandbox and anything it is
+# refused is logged by the agent itself, in the `openshell` namespace, as
+# `[security] blocked URL fetch` / `[tools] web_fetch failed`. Measured on
+# rosa-jm92h: a real block of apod.nasa.gov sat in Loki while this script
+# reported "No blocked requests found."
+#
+# Detect the same way demo-preflight.sh does -- no Claw CRD means sandboxed.
+if oc get crd claws.openclaw.dev >/dev/null 2>&1 \
+   || oc get crd claws.claw.redhat.com >/dev/null 2>&1; then
+  TOPOLOGY=operator
 else
-  QUERY='{k8s_container_name="proxy"} |~ "blocked"'
+  TOPOLOGY=sandboxed
+fi
+
+# Support shorthand: "user2" → "agentic-user2"
+if [[ -n "$NS_FILTER" && "$NS_FILTER" != agentic-* ]]; then
+  NS_FILTER="agentic-${NS_FILTER}"
+fi
+
+if [[ "$TOPOLOGY" == operator ]]; then
+  if [[ -n "$NS_FILTER" ]]; then
+    QUERY="{k8s_container_name=\"proxy\", k8s_namespace_name=\"${NS_FILTER}\"} |~ \"blocked\""
+  else
+    QUERY='{k8s_container_name="proxy"} |~ "blocked"'
+  fi
+else
+  # SCOPE BY LABEL AND KEEP THE REGEX NARROW -- this query is run across 150
+  # pods and the cost is not academic. Measured over a 6h window:
+  #   {ns="openshell"} |~ "...|network_broker" != "os error 115" | json
+  #                                               -> TIMED OUT at 120s
+  #   same, cheap `!=` moved before the regex, no | json      -> 25.8s
+  #   {ns="openshell", container="agent"} |~ "blocked URL fetch|web_fetch failed"
+  #                                               -> 1.3s, identical results
+  #
+  # Two reasons for the 90x. `network_broker` matches the supervisor's
+  # EINPROGRESS chatter -- 3988 of every 4000 lines on ONE seat, before
+  # multiplying by the fleet -- so the regex matched millions of lines and
+  # only then were they filtered. And LogQL applies filters left to right,
+  # so an exclusion placed after an expensive match saves nothing.
+  # The container label narrows the streams at the index instead.
+  #
+  # A sandboxed seat's pod lives in `openshell` and is named after the
+  # tenant namespace, so a per-seat filter is a pod filter here.
+  if [[ -n "$NS_FILTER" ]]; then
+    QUERY="{k8s_namespace_name=\"openshell\", k8s_container_name=\"agent\", k8s_pod_name=\"${NS_FILTER}--claw\"} |~ \"blocked URL fetch|web_fetch failed\""
+  else
+    QUERY='{k8s_namespace_name="openshell", k8s_container_name="agent"} |~ "blocked URL fetch|web_fetch failed"'
+  fi
 fi
 
 echo ""
@@ -205,6 +250,12 @@ while i < len(chunks):
 
     for stream in results:
         ns = stream.get('stream', {}).get('k8s_namespace_name', '?')
+        # ON A SANDBOXED FLEET EVERY LINE IS IN ONE NAMESPACE (openshell), so
+        # k8s_namespace_name would collapse all 150 seats into a single row.
+        # The pod carries the seat: agentic-user101--claw.
+        pod = stream.get('stream', {}).get('k8s_pod_name', '')
+        if ns == 'openshell' and pod.endswith('--claw'):
+            ns = pod[:-len('--claw')]
         for ts, line in stream.get('values', []):
             total += 1
             domain = '(unknown)'
@@ -221,6 +272,36 @@ while i < len(chunks):
                 m = re.search(r'\"host\":\"([^\"]+)\"', line)
                 if m:
                     domain = re.sub(r':\d+$', '', m.group(1))
+
+            # SANDBOXED LINES ARE PLAIN TEXT, not the proxy JSON. They name the
+            # target two different ways depending on which guard fired:
+            #   [security] blocked URL fetch (url-fetch) targetOrigin=https://apod.nasa.gov
+            #              reason=Blocked: resolves to private/internal/special-use IP
+            #   [tools]    web_fetch failed: ... raw_params={'url':'https://apod...'}
+            # Take whichever is present, so a tools-only line still reports a
+            # domain. NOTE: this whole python block is inside a DOUBLE-QUOTED
+            # python3 -c, so every double quote here must stay escaped.
+            if domain == '(unknown)':
+                # SEARCH THE DECODED MESSAGE, NOT THE RAW LINE. The collector
+                # wraps each entry in a JSON envelope, so inside \$line the
+                # tools form appears as raw_params={\\\"url\\\":\\\"https://...
+                # -- escaped, and the obvious regex misses it. targetOrigin has
+                # no quotes so it matches either way, which is exactly the kind
+                # of half-success that hides the bug: one row resolved and one
+                # row '(unknown)' for the same single block.
+                try:
+                    text = json.loads(line).get('message', line)
+                except (json.JSONDecodeError, TypeError):
+                    text = line
+                m = (re.search(r'targetOrigin=https?://([^/\s\"]+)', text)
+                     or re.search(r'raw_params=.{0,4}url.{0,4}:.{0,4}https?://([^/\"\\\\]+)', text)
+                     or re.search(r'\burl=https?://([^/\s\"]+)', text))
+                if m:
+                    domain = re.sub(r':\d+\$', '', m.group(1))
+                if timestamp == '-':
+                    t = re.search(r'(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})', text)
+                    if t:
+                        timestamp = t.group(1)
 
             domain_counts[domain] += 1
             domain_namespaces[domain].add(ns)
