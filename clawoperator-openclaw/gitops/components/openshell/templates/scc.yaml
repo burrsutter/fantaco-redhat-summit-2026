@@ -1,0 +1,29 @@
+---
+# The privileged SCC for the sandbox ServiceAccount.
+#
+# A sandbox pod runs a supervisor that sets up network namespaces and installs
+# Landlock rules. restricted-v2 forbids both, and the failure is not a clean
+# admission error on the Sandbox object -- the pod is created and the supervisor
+# dies, so the sandbox simply never reaches Ready.
+#
+# This is the object `oc adm policy add-scc-to-user privileged -z` creates, and
+# like that command it works BEFORE the ServiceAccount exists: the upstream
+# chart creates openshell-sandbox one wave later. Binding by name rather than
+# by the namespace's SA group keeps the grant to exactly one account.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openshell-sandbox-privileged
+  namespace: {{ .Values.openshell.namespace }}
+  labels:
+    {{- include "openshell.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:openshift:scc:privileged
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.openshell.sandboxServiceAccount }}
+    namespace: {{ .Values.openshell.namespace }}

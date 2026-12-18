@@ -1,0 +1,67 @@
+{{- if .Values.skills.inject }}
+{{/*
+The skills and workspace templates the sandboxed claw is seeded with.
+
+READ OFF DISK AT RENDER TIME with .Files.Get, which is the whole reason the
+content was moved under files/ in this chart. components/tenant-runtime cannot
+do this -- the files are outside ITS chart -- so it fetches the ~81MB repo
+archive instead and copies into a running pod. This renders 52K into a
+ConfigMap and the provisioning hook writes it over `exec`.
+
+A MISSING FILE FAILS THE RENDER, deliberately. The alternative is a ConfigMap
+with an empty value, which the hook would write as a 0-byte SKILL.md and
+verify as present: the sandbox comes up, `skills check` finds the directory,
+and the agent then hallucinates the skill's contents. A typo in skills.names
+has to be loud here, because at run time it is indistinguishable from a model
+that simply did not use the skill.
+
+KEYS ARE FLATTENED because a ConfigMap key cannot contain a slash. The hook
+maps them back to paths; the `skill--` and `tpl--` prefixes are what it
+ranges over, so renaming them means changing both files together.
+*/}}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openshell-openclaw-skills
+  namespace: {{ include "openshellTenant.ns" . }}
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+    # Same reason as config-configmap.yaml: Argo does not count hook resources
+    # as managed, so without a managed object that changes, editing the skill
+    # content alone leaves the Application trivially Synced and the PostSync
+    # hook never fires. The chart version here makes the ConfigMap differ,
+    # which makes Argo sync, which runs the hook.
+    openshell.redhat.com/chart-version: {{ .Chart.Version | quote }}
+data:
+{{- range .Values.skills.names }}
+  {{- $path := printf "files/claw_skills/%s/SKILL.md" . }}
+  {{- $body := $.Files.Get $path }}
+  {{- if not $body }}
+  {{- fail (printf "skills.names lists %q but %s is missing or empty in the chart. The hook would write a 0-byte SKILL.md and verify it as present, and the agent would then invent the skill's contents at demo time. Check the name against files/claw_skills/." . $path) }}
+  {{- end }}
+  skill--{{ . }}.md: |
+{{ $body | indent 4 }}
+{{- end }}
+{{- range .Values.skills.templates }}
+  {{- $path := printf "files/workspace-templates/%s" . }}
+  {{- $body := $.Files.Get $path }}
+  {{- if not $body }}
+  {{- fail (printf "skills.templates lists %q but %s is missing or empty in the chart. Check the name against files/workspace-templates/." . $path) }}
+  {{- end }}
+  tpl--{{ . }}: |
+{{ $body | indent 4 }}
+{{- end }}
+{{- $appendPath := "files/workspace-templates/AGENTS.md.append" }}
+{{- $append := .Files.Get $appendPath }}
+{{- if not $append }}
+{{- fail (printf "%s is missing or empty in the chart, so the sandboxed claw would be seeded with no AGENTS.md guidance at all." $appendPath) }}
+{{- end }}
+  # APPENDED to AGENTS.md, not written over it. The name says .append and the
+  # seat's hook treats it that way; writing it as AGENTS.md would drop whatever
+  # the image already seeds there.
+  agents-append.md: |
+{{ $append | indent 4 }}
+{{- end }}

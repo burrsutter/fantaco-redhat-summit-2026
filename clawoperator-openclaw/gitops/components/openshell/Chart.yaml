@@ -1,0 +1,11 @@
+apiVersion: v2
+name: openshell
+description: >-
+  Platform prerequisites for OpenShell agent sandboxing: the Red Hat Agent
+  Sandbox operator, the privileged SCC the sandbox supervisor needs, the
+  gateway's JWT signing keypair, the ingress fence around an unauthenticated
+  gateway, and a tools pod carrying the pinned openshell CLI. The gateway Helm
+  release itself is a separate Application, rendered from the upstream chart.
+type: application
+version: 0.1.1
+appVersion: "0.1.9"

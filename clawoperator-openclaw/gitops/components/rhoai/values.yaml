@@ -1,0 +1,80 @@
+rhoai:
+  # stable-3.x gives rhods-operator 3.5.3 — the version the demo is
+  # validated against.
+  channel: "stable-3.x"
+  operatorNamespace: "redhat-ods-operator"
+  dscName: "default-dsc"
+  # Hard dependency from RHOAI 3.6 -- mcp-lifecycle-operator mounts two
+  # cert-manager-issued secrets and hangs in ContainerCreating for ever
+  # without them. ROSA does not ship cert-manager. See
+  # templates/cert-manager-operator.yaml.
+  certManager:
+    enabled: true
+    name: "openshift-cert-manager-operator"
+    namespace: "cert-manager-operator"
+    channel: "stable-v1"
+  # AI GATEWAY CONTROLLER MEMORY. RHOAI 3.6.0 ships it at 256Mi, which
+  # OOMKills on a seat fleet -- 150 namespaces took 227 restarts in 20h on
+  # rosa-jm92h and the whole MaaS chain went down behind it, with Argo green.
+  # The DSC has no resource knob and the Deployment belongs to the RHOAI
+  # operator, so templates/aigateway-resources-job.yaml patches it after sync.
+  aiGatewayResources:
+    enabled: true
+    namespace: "redhat-ods-applications"
+    deployment: "ai-gateway-controller"
+    memoryLimit: "2Gi"
+    memoryRequest: "512Mi"
+
+  # AUTOMATIC IS HOW 3.6.0 ARRIVED UNANNOUNCED. Leave Automatic for a first
+  # install -- Manual would stall it waiting for an approval nobody is there
+  # to give -- then set this to Manual on a cluster that has to survive until
+  # a known date. Argo owns the Subscription and selfHeal reverts a manual
+  # `oc patch` within minutes, so it has to be changed HERE.
+  installPlanApproval: "Automatic"
+  # False when the RHDP order form already installed the RHOAI base.
+  # The DataScienceCluster is applied regardless — see the root chart.
+  installOperator: true
+
+  # RHOAI "Observe & monitor": Usage, model metrics, distributed
+  # workloads. See templates/observability-operators.yaml for why all
+  # three operators are installed even if you never open those pages.
+  observability:
+    enabled: true
+    monitoringNamespace: "redhat-ods-monitoring"
+    metricsStorage: "20Gi"
+    metricsRetention: "7d"
+    tracesRetention: "168h"
+    traceSampleRatio: "0.1"
+    operators:
+      # NOT assumed pre-installed. A self-managed OCP cluster has none
+      # of these; only ROSA tends to ship the first.
+      #
+      # NOTE THE NAMESPACE on the first one. COO goes in its OWN
+      # namespace, not openshift-operators, for two reasons measured on
+      # sv68v:
+      #   1. RHOAI's monitoring precondition keeps reporting
+      #      "ClusterObservability operator must be installed" when COO
+      #      is installed cluster-wide, even with the CSV Succeeded and
+      #      every CRD registered.
+      #   2. RHOAI creates a NetworkPolicy perses-operator-access in
+      #      redhat-ods-monitoring admitting port 8080 only from
+      #      namespace openshift-cluster-observability-operator. Install
+      #      COO anywhere else and that policy can never match: Perses
+      #      serves 200s with zero dashboards and the console says
+      #      "No dashboards were found. Verify that the monitoring stack
+      #      is configured correctly", pointing at a stack that is green.
+      # Installing it where RHOAI expects avoids the trap instead of
+      # patching the policy afterwards.
+      - name: cluster-observability-operator
+        channel: stable
+        namespace: openshift-cluster-observability-operator
+        ownNamespace: true
+      - name: opentelemetry-product
+        channel: stable
+        namespace: openshift-operators
+      - name: tempo-product
+        channel: stable
+        namespace: openshift-operators
+
+images:
+  cli: "image-registry.openshift-image-registry.svc:5000/openshift/cli:latest"

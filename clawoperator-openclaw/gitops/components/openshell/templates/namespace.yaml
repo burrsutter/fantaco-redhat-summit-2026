@@ -1,0 +1,17 @@
+---
+# The platform namespace: the gateway, the console, the tools pod and EVERY
+# sandbox pod on the cluster.
+#
+# OWNED BY THIS CHART, not by CreateNamespace on the gateway Application. A
+# namespace made by CreateNamespace cannot carry labels, and the ingress fence
+# plus the tenant hooks both select on them. The gateway Application therefore
+# runs one wave later and does not create it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.openshell.namespace }}
+  labels:
+    {{- include "openshell.labels" . | nindent 4 }}
+  annotations:
+    # Before everything else in this component.
+    argocd.argoproj.io/sync-wave: "-1"

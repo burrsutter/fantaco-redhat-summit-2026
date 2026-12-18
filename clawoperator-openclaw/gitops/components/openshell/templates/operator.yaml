@@ -1,0 +1,169 @@
+{{- if .Values.operator.enabled }}
+---
+# Red Hat Agent Sandbox operator - the controller behind the
+# sandboxes.agents.x-k8s.io CRD that OpenShell drives.
+#
+# Dev Preview in RHOAI 3.5, Tech Preview in 3.6. `preview-0.9` is the ONLY
+# channel the packagemanifest advertises; there is no `stable`, so do not
+# "upgrade" it to one. Installs cluster-wide into openshift-operators, where the
+# global OperatorGroup already is - adding a second one there is how every CSV in
+# a namespace ends up TooManyOperatorGroups (see ADR A3 for the ODF version of
+# that mistake).
+#
+# It brings four CRDs; only sandboxes.agents.x-k8s.io matters here.
+# sandboxclaims / sandboxtemplates / sandboxwarmpools go unused.
+#
+# The RHOAI dashboard's "AI hub > Agents" page reads Sandbox objects, so a
+# sandbox created through the gateway also shows up there.
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: agent-sandbox-operator
+  namespace: {{ .Values.operator.namespace }}
+  labels:
+    {{- include "openshell.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  channel: {{ .Values.operator.channel }}
+  installPlanApproval: Automatic
+  name: agent-sandbox-operator
+  source: {{ .Values.operator.source }}
+  sourceNamespace: {{ .Values.operator.sourceNamespace }}
+---
+{{/*
+A HOOK THAT WAITS, BECAUSE A WAVE CANNOT (ADR A4).
+
+Sync waves order APPLIES. They do not wait for a CRD to be registered. The
+gateway Application in the next platform wave renders objects that reference
+sandboxes.agents.x-k8s.io, and the upstream chart's own preflight asserts the
+API is served -- so the CRD has to EXIST, not merely have been requested.
+
+A Sync hook at wave 1 runs after the Subscription at wave 0 and before this
+Application reports Healthy, which is what gates the next platform wave.
+*/}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openshell-operator-wait
+  namespace: {{ .Values.openshell.namespace }}
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "1"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: openshell-operator-wait
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "1"
+rules:
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get", "list"]
+  - apiGroups: ["operators.coreos.com"]
+    resources: ["subscriptions", "clusterserviceversions", "installplans"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: openshell-operator-wait
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "1"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: openshell-operator-wait
+subjects:
+  - kind: ServiceAccount
+    name: openshell-operator-wait
+    namespace: {{ .Values.openshell.namespace }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  # Checksum in the name: Jobs are immutable, so a changed channel or poll count
+  # has to be a different object or a Complete one is silently reused.
+  name: openshell-operator-wait-{{ printf "%v|%v|%v" .Chart.Version .Values.operator.channel .Values.operator.waitPolls | sha256sum | trunc 8 }}
+  namespace: {{ .Values.openshell.namespace }}
+  labels:
+    {{- include "openshell.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  backoffLimit: 1
+  # ADR A8: hook evidence outlives the hook. The default hour deleted the Jobs
+  # before anyone could read why they failed, leaving only a green Application.
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      serviceAccountName: openshell-operator-wait
+      restartPolicy: Never
+      containers:
+        - name: wait
+          image: {{ .Values.toolsPod.image | quote }}
+          env:
+            - name: CRD
+              value: "sandboxes.agents.x-k8s.io"
+            - name: OPERATOR_NS
+              value: {{ .Values.operator.namespace | quote }}
+            - name: WAIT_POLLS
+              value: {{ .Values.operator.waitPolls | quote }}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail   # not -e: this has to report, not abort blind
+
+              # ADR A7: A HOOK THAT CANNOT TELL "forbidden" FROM "absent" MUST
+              # FAIL. A positive control first -- if listing CRDs at all is
+              # denied, every later "not found" below is a lie.
+              if ! err=$(oc get crd --no-headers 2>&1 >/dev/null); then
+                echo "ERROR: cannot list CRDs at all: ${err}" >&2
+                echo "This is a permissions problem, not a missing operator." >&2
+                exit 1
+              fi
+
+              echo "waiting for CRD ${CRD} (${WAIT_POLLS} x 15s)"
+              for i in $(seq 1 "$WAIT_POLLS"); do
+                if oc get crd "$CRD" >/dev/null 2>&1; then
+                  echo "CRD ${CRD} registered after $((i*15))s"
+                  break
+                fi
+                if [ "$i" -eq "$WAIT_POLLS" ]; then
+                  echo "ERROR: ${CRD} never appeared." >&2
+                  echo "Check:  oc -n ${OPERATOR_NS} get sub agent-sandbox-operator -o yaml" >&2
+                  echo "        oc -n ${OPERATOR_NS} get csv | grep agent-sandbox" >&2
+                  echo "        oc get packagemanifest agent-sandbox-operator -o jsonpath='{.status.channels[*].name}'" >&2
+                  exit 1
+                fi
+                sleep 15
+              done
+
+              # The CSV is reported, not gated on: the CRD being registered is
+              # what the gateway actually needs, and a CSV that is still
+              # Installing with the CRD present is not a failure.
+              CSV=$(oc -n "$OPERATOR_NS" get subscription agent-sandbox-operator \
+                      -o jsonpath='{.status.installedCSV}' 2>/dev/null || true)
+              if [ -n "$CSV" ]; then
+                PHASE=$(oc -n "$OPERATOR_NS" get "csv/${CSV}" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+                echo "operator: ${CSV} (${PHASE:-unknown})"
+              else
+                echo "NOTE: no installedCSV on the Subscription yet; the CRD is present, continuing."
+              fi
+
+              # Which API version is served decides what the gateway's own
+              # preflight would have asserted. Worth printing: v1beta1 and
+              # v1alpha1 are both acceptable to it.
+              oc get crd "$CRD" -o jsonpath='{range .spec.versions[*]}{.name}{" served="}{.served}{"\n"}{end}'
+          resources:
+            requests: {cpu: 20m, memory: 96Mi}
+            limits: {cpu: "1", memory: 512Mi}
+{{- end }}

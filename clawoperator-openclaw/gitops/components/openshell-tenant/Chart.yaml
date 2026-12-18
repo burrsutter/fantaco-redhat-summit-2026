@@ -1,0 +1,10 @@
+apiVersion: v2
+name: openshell-tenant
+description: >-
+  This tenant's half of the OpenShell add-on: a workspace on the platform
+  gateway and two sandboxed OpenClaw agents inside it, identical in every
+  respect except their egress policy. Announced at the end of the tenant's own
+  creation, the way broker-refresh announces its audience Route.
+type: application
+version: 0.1.1
+appVersion: "0.1.9"

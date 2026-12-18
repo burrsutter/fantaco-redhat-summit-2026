@@ -1,0 +1,24 @@
+broker:
+  namespace: "session-broker"
+  deployment: "session-broker"
+  # The per-seat Route the broker hands attendees to. Every seat names it
+  # the same thing; the namespace is what differs.
+  audienceRouteName: "audience"
+  # The same thing for a SANDBOXED seat, which has no Claw CR and therefore
+  # no `audience` Route at all -- the OpenShell Console Route is the
+  # attendee's entry point instead.
+  sandboxRouteName: "openshell-console"
+  # Where that seat keeps its #token. The operator publishes it on the Claw
+  # CR's .status.url; a sandboxed seat mirrors it into a Secret.
+  sandboxTokenSecret: "openshell-claw-gateway-token"
+  # 60 x 10s. A sandbox takes a few minutes to publish its token, and this
+  # hook has no second chance -- it is the only run per sync.
+  waitPolls: 60
+
+seats:
+  # How many seats to wait for. Forwarded from the root chart's seat count,
+  # so the hook can tell "still settling" from "this is all there is".
+  count: 1
+
+images:
+  cli: "image-registry.openshift-image-registry.svc:5000/openshift/cli:latest"

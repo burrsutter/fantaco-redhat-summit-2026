@@ -1,0 +1,57 @@
+{{/*
+SKIPPED ENTIRELY FOR A SANDBOXED SEAT.
+
+seat.sandboxed means this seat's claw runs inside an OpenShell sandbox
+(components/openshell-tenant) instead of on the claw-operator, so there is no
+Claw CR, no `instance` Deployment and no `instance` Service for any of this to
+point at. Rendering it anyway is not harmless: the audience Route would 503
+against a Service that does not exist, and the NetworkPolicies and the
+ServiceMonitor would select pods that are never created -- all of which reads
+as a broken seat rather than one that deliberately has no operator claw.
+
+The flag is a CUTOVER TOOL, not a supported two-path configuration: when the
+default flips, this gate and the operator path go together.
+*/}}
+{{- if not .Values.seat.sandboxed }}
+{{- if .Values.observability.serviceMonitor }}
+---
+# Gateway metrics.
+#
+# THE CREDENTIAL REFERENCE IS THE WHOLE POINT OF THIS FILE. The stale
+# enable-prometheus.sh writes `credentials: {name: claw-password}`, a
+# Secret that no longer exists. The Prometheus Operator then REJECTS the
+# entire ServiceMonitor — the namespace never becomes a target at all, and
+# the only trace is a `skipping object` / InvalidConfiguration warning in
+# the prometheus-operator log in openshift-user-workload-monitoring. On
+# one cluster that silently produced 64 rejected ServiceMonitors.
+#
+# Triage by symptom:
+#   no target at all        -> rejected ServiceMonitor (this)
+#   target present, up=0    -> the gateway booted without the
+#                              diagnostics-prometheus plugin
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: openclaw-gateway
+  namespace: {{ .Values.seat.namespace }}
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+  annotations:
+    argocd.argoproj.io/sync-wave: "10"
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  endpoints:
+    - interval: 30s
+      port: gateway
+      path: /api/diagnostics/prometheus
+      authorization:
+        type: Bearer
+        credentials:
+          name: instance-gateway-token
+          key: token
+  selector:
+    matchLabels:
+      app: claw
+      claw.sandbox.redhat.com/instance: instance
+{{- end }}
+{{- end }}

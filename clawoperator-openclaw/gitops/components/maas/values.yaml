@@ -1,0 +1,99 @@
+maas:
+  # Injected by AgnosticV at order time. The one credential nothing in the
+  # cluster can mint for itself; without it there is no model and no seat
+  # can infer. Empty is a valid state — the chart then skips the Secret and
+  # expects you to create it out of band, which is what the scripts do.
+  upstreamApiKey: ""
+
+  # FQDN ONLY. No scheme, no path. "https://host/v1" is rejected by the
+  # CRD — the /v1 belongs in the ExternalModel path, not here.
+  upstreamEndpoint: "maas-rhdp.apps.maas.redhatworkshops.io"
+  model: "qwen3-235b-a22b"
+
+  tokenLimit: 50000000
+  tokenWindow: "1h"
+
+  tenantNamespace: "models-as-a-service"
+  infraNamespace: "redhat-ai-gateway-infra"
+  gatewayNamespace: "openshift-ingress"
+  gatewayName: "maas-default-gateway"
+  gatewayHost: ""
+  gatewayClassName: "openshift-default"
+  # LoadBalancer (default) or ClusterIP.
+  #
+  # openshift-default gives the Gateway a type=LoadBalancer Service. On ROSA
+  # that silently becomes an AWS ELB and Route53 auto-creates the DNS record,
+  # so it just works and you never see the ELB. On a cluster with no cloud
+  # load balancer and no DNS zones — BareMetal/CNV, which is what RHDP orders
+  # are — the Service sits <pending> forever, the Gateway never reaches
+  # Programmed, and the MaaS sync parks on its health gate. Nothing after it
+  # is created: no model, so no key, so every seat's Claw fails
+  # CredentialsResolved=False. Diagnosed on cluster-sdglg 2026-11-28.
+  #
+  # ClusterIP renders a ConfigMap pinning the Service plus a Route in front of
+  # it, which is how the cluster exposes everything else (34 Routes there) and
+  # how RHOAI already runs its own data-science-gateway. Setting it flipped
+  # Programmed to True immediately.
+  #
+  # Only keep LoadBalancer if you deliberately want the MaaS gateway off the
+  # shared ingress controller — e.g. load high enough to be worth its own LB.
+  gatewayServiceType: "ClusterIP"
+  # Router timeout for the MaaS Route. Generations stream for minutes; the
+  # router's default `timeout server` is 30s. Only used when
+  # gatewayServiceType is ClusterIP (i.e. when we create the Route).
+  gatewayRouteTimeout: "1h"
+  # A bare cluster has no GatewayClass. See templates/gateway.yaml.
+  createGatewayClass: true
+  # Empty means "use the cluster's default ingress certificate", resolved
+  # by name at render time is not possible, so set it explicitly if your
+  # ingresscontroller has a custom defaultCertificate. On a stock IPI
+  # cluster the usual value is the self-signed router cert secret.
+  tlsSecretName: ""
+
+  # PostgreSQL for the MaaS API. "MaaS API cannot start without a
+  # database" — this is prerequisite 2 of 5.
+  database:
+    enabled: true
+    image: "registry.redhat.io/rhel9/postgresql-16"
+    storage: "10Gi"
+    user: "maas"
+    name: "maas"
+    # Generated on first install and preserved across syncs. Never
+    # rotated by a resync — see templates/database.yaml.
+    password: ""
+
+  # Red Hat Connectivity Link. RHCL *is* the supported Kuadrant: package
+  # rhcl-operator, API group kuadrant.io, activating CR kind Kuadrant.
+  # Do NOT use the community kuadrant-operator, and do NOT pre-install
+  # authorino-operator on its own — RHCL pins an exact Authorino version
+  # and a standalone subscription resolving higher makes RHCL
+  # unresolvable with ConstraintsNotSatisfiable.
+  connectivityLink:
+    enabled: true
+    channel: "stable"
+    # Raises the operator above its stock 300Mi, which is not enough to hold
+    # its caches on a fleet -- see templates/connectivity-link.yaml. 441Mi
+    # measured at 100 seats, so 2Gi is roughly 4x headroom and still small
+    # next to what it protects.
+    resources:
+      requests: {cpu: "200m", memory: "512Mi"}
+      limits: {cpu: "1", memory: "2Gi"}
+
+seats:
+  count: 1
+  namespacePrefix: "agentic-user"
+
+storage:
+  # Empty = use the cluster's DEFAULT StorageClass; templates omit
+  # storageClassName entirely when this is empty.
+  #
+  # This is the FALLBACK, and it is the one that actually decides. The
+  # cluster chart passes storage.className down, but when that value is
+  # empty it arrives as `storage: {}` and Helm falls back to here. Setting
+  # only the cluster-level default to "" therefore changed nothing: a fresh
+  # cluster-xwgk5 still created 3 PVCs on gp3-csi and they all sat Pending.
+  className: ""
+
+deployer:
+  # Seeds the deterministic PostgreSQL password. See templates/database.yaml.
+  guid: ""

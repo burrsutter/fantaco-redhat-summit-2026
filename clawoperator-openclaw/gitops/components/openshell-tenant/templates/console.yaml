@@ -1,0 +1,434 @@
+{{- if .Values.console.enabled }}
+{{/*
+================================================================
+THE ATTENDEE-FACING CONSOLE for this tenant's sandboxed claw.
+================================================================
+
+Route(edge) -> nginx (Host rewrite) -> gateway:8080 -> supervisor:5500
+            -> sandbox loopback:18789 -> OpenClaw's own token auth
+
+WHY A PROXY EXISTS AT ALL. The OpenShell runtime device-binds every listener to
+loopback: a server asking for 0.0.0.0:18789 appears in the pod netns as
+`0.0.0.0%lo:18789`, so the ingress router cannot reach it even with a
+NetworkPolicy allowing the node CIDR. Route -> Service -> pod, which is how the
+claw-operator publishes a claw, is therefore impossible for a sandbox. The
+supervisor boundary is the only door in, and the gateway's Host-based HTTP proxy
+is the only published path to it.
+
+The gateway answers that path only on the hostname it minted --
+`<workspace>--<sandbox>--<service>.openshell.localhost:8080` -- which a browser
+can never send to a public HTTPS URL. So nginx rewrites the Host and does
+nothing else. That is the entire job.
+
+WHY THIS IS SAFE, which is the part worth reading twice. The gateway serves its
+FULL gRPC admin API, UNAUTHENTICATED, on every hostname it answers, because
+server.auth.allowUnauthenticatedUsers is true (ADR A11: `openshell gateway
+login` is a browser device flow no Argo hook can drive). Measured with zero
+credentials: GetCurrentUser returns `unauthenticated-local-dev` with roles
+openshell-user AND openshell-admin, scope `openshell:all`; ListWorkspaces
+returns every tenant on the cluster; CreateWorkspace with an empty body gets as
+far as field validation. A Route pointed at the gateway Service would publish
+cluster-wide sandbox admin to the internet.
+
+This shape does not, for four independent reasons:
+
+  1. the Route targets the PROXY, never the gateway Service, so the ingress
+     router never reaches the gateway and
+     openshell-gateway-allow-platform-and-tenants is untouched;
+  2. nginx proxies HTTP/1.1 upstream, which structurally CANNOT carry gRPC --
+     this is a protocol property, not a configuration one;
+  3. an explicit 403 on /openshell.v1.* as belt and braces;
+  4. the proxy pins exactly ONE Host, so one sandbox service is reachable
+     through it and no other.
+
+Verified end to end through the public Route: the Console loaded (200 with the
+token), and POST /openshell.v1.OpenShell/ListWorkspaces returned 403 with ZERO
+workspace names in the body.
+
+IT LIVES IN THE TENANT'S NAMESPACE, NOT IN `openshell`, and that is not
+cosmetic. The tenant AppProject permits only the tenant namespace pattern and
+the Argo namespace, so an Application writing into `openshell` is rejected with
+"not permitted in project". Putting it here also means the tenant's own
+ResourceQuota applies to it and Argo prunes it with the rest of the tenant.
+It can still reach the gateway because tenant namespaces carry
+demo.redhat.com/application=openclaw-on-openshift, which is exactly what the
+gateway's ingress policy admits on 8080.
+*/}}
+{{- $gwHost := printf "%s--%s--%s.openshell.localhost:%v" (include "openshellTenant.workspace" .) (first .Values.openshell.sandboxes).name .Values.console.serviceName (int .Values.openshell.gatewayPort) }}
+{{- $upstream := printf "%s.%s.svc.cluster.local:%v" .Values.openshell.gatewayService .Values.openshell.namespace (int .Values.openshell.gatewayPort) }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openshell-console-proxy
+  namespace: {{ include "openshellTenant.ns" . }}
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+    app: openshell-console-proxy
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+data:
+  nginx.conf: |
+    worker_processes 1;
+    error_log /dev/stderr warn;
+    # EVERY WRITABLE PATH IS UNDER /tmp, because restricted-v2 runs this as an
+    # arbitrary UID with a read-only-by-convention image. nginx otherwise dies
+    # at startup trying to create its temp directories, which reads as an image
+    # problem rather than an SCC one.
+    pid /tmp/nginx.pid;
+    events { worker_connections 1024; }
+    http {
+      access_log /dev/stdout;
+      client_body_temp_path /tmp/client;
+      proxy_temp_path /tmp/proxy;
+      fastcgi_temp_path /tmp/fastcgi;
+      uwsgi_temp_path /tmp/uwsgi;
+      scgi_temp_path /tmp/scgi;
+      # The Control UI is a WebSocket app; without this map the chat connects
+      # and then silently never streams a token.
+      map $http_upgrade $connection_upgrade {
+        default upgrade;
+        ''      close;
+      }
+      {{- if .Values.metrics.enabled }}
+      # METRICS LISTENER, DELIBERATELY NOT 8080.
+      #
+      # The Route points at 8080, so anything served there is on the public
+      # internet. This port is never routed and the NetworkPolicy admits only
+      # the collector's namespace, which is what makes it safe to attach the
+      # gateway token to requests arriving here.
+      #
+      # WHY THE TOKEN IS INJECTED HERE RATHER THAN CARRIED BY THE SCRAPE. A
+      # ServiceMonitor cannot carry a bearer token on this stack at all: the
+      # OTel target allocator hands scrape configs to collectors over HTTP, so
+      # it REDACTS credentials to the literal string "<secret>". The collector
+      # then sends `Authorization: Bearer <secret>`, the gateway reads that as
+      # a malformed bearer and answers 400, and the only symptom is a scrape
+      # error with an empty body. Measured on cluster-fk7xj: the allocator's
+      # own /scrape_configs reported a credential of length 8, and sending a
+      # deliberately malformed bearer by hand reproduced the same 400.
+      #
+      # components/seat has the same ServiceMonitor shape for the operator
+      # path, so per-seat metrics have never worked there either.
+      #
+      # ${METRICS_TOKEN} is substituted at container start from the mounted
+      # Secret -- see the initContainer. It is NOT in this ConfigMap.
+      server {
+        listen 8081;
+        location = /api/diagnostics/prometheus {
+          proxy_pass http://{{ $upstream }};
+          proxy_set_header Host {{ $gwHost }};
+          proxy_http_version 1.1;
+          proxy_set_header Authorization "Bearer ${METRICS_TOKEN}";
+        }
+        location / { return 404; }
+      }
+      {{- end }}
+      server {
+        listen 8080;
+        # Belt and braces. nginx cannot carry gRPC over an HTTP/1.1 upstream
+        # anyway, so the admin API is already unreachable by protocol -- but
+        # someone will eventually "fix" the upstream to grpc_pass, and this
+        # line is what makes that fail loudly instead of silently publishing
+        # cluster-wide sandbox admin.
+        location ~ ^/openshell\.v1\. { return 403; }
+        location / {
+          proxy_pass http://{{ $upstream }};
+          # THE WHOLE POINT OF THIS FILE: the gateway's HTTP proxy dispatches
+          # on Host and answers only to the host it minted for this service.
+          proxy_set_header Host {{ $gwHost }};
+          proxy_http_version 1.1;
+          proxy_set_header Upgrade $http_upgrade;
+          proxy_set_header Connection $connection_upgrade;
+          proxy_set_header X-Forwarded-Proto https;
+          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          # Long-lived: an agent turn can think for minutes, and the default
+          # 60s read timeout cuts the stream mid-answer.
+          proxy_read_timeout 3600s;
+          proxy_send_timeout 3600s;
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openshell-console-proxy
+  namespace: {{ include "openshellTenant.ns" . }}
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+    app: openshell-console-proxy
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    # Roll the pod when the Host or the upstream changes. Without this nginx
+    # keeps serving the old Host and the Console 404s behind a green
+    # Application, because a ConfigMap change alone never restarts a pod.
+    checksum/nginx-conf: {{ printf "%s|%s" $gwHost $upstream | sha256sum | trunc 16 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: openshell-console-proxy
+  template:
+    metadata:
+      labels:
+        demo.redhat.com/application: "openclaw-on-openshift"
+        app: openshell-console-proxy
+    spec:
+      {{- if .Values.metrics.enabled }}
+      # Substitutes ${METRICS_TOKEN} into the config from the mounted Secret,
+      # so the credential never lands in the ConfigMap or in git. envsubst is
+      # not in the nginx image, so this uses sed with a delimiter the token
+      # cannot contain (it is hex).
+      initContainers:
+        - name: render-conf
+          image: {{ .Values.console.image | quote }}
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              # THE TOKEN MAY NOT EXIST YET, AND THAT MUST NOT BLOCK THE POD.
+              # It is minted by the PostSync provisioning hook, which Argo
+              # runs only after every resource in this Application is
+              # healthy -- including this Deployment. Requiring the Secret
+              # here deadlocks a COLD install: pod waits for token, token
+              # waits for sync, sync waits for pod. Measured on rosa-4brhx.
+              # Rendering an empty token costs only the metrics endpoint,
+              # which 400s until the hook rolls this Deployment.
+              TOKEN=""
+              if [ -r /etc/metrics-token/token ]; then
+                TOKEN=$(cat /etc/metrics-token/token)
+                echo "rendered nginx.conf with the metrics token"
+              else
+                echo "metrics token not minted yet; rendering without it."
+                echo "the provisioning hook restarts this pod once it exists."
+              fi
+              sed "s|\${METRICS_TOKEN}|${TOKEN}|" \
+                /etc/nginx-custom/nginx.conf > /etc/nginx-rendered/nginx.conf
+          volumeMounts:
+            - name: conf
+              mountPath: /etc/nginx-custom
+              readOnly: true
+            - name: metrics-token
+              mountPath: /etc/metrics-token
+              readOnly: true
+            - name: rendered
+              mountPath: /etc/nginx-rendered
+          # NOT OPTIONAL WHERE THE NAMESPACE HAS A ResourceQuota, which is the
+          # all-in-one fleet (components/seat sets one per seat; the tenant
+          # chart leaves it to the order). A quota with limits.cpu in it
+          # rejects any pod whose containers do not all declare one, INIT
+          # CONTAINERS INCLUDED, so the whole Deployment fails at admission:
+          #   pods "openshell-console-proxy-..." is forbidden: failed quota:
+          #   must specify limits.cpu for: render-conf
+          # The Deployment then never becomes available, which stops the sync
+          # wave, which stops the PostSync hook that mints the very token this
+          # container is rendering. Measured on rosa-4brhx 2026-12-11.
+          #
+          # One sed over a 4KB file: the request is a formality, the limit is
+          # the thing the quota wants to see.
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+      {{- end }}
+      containers:
+        - name: nginx
+          image: {{ .Values.console.image | quote }}
+          {{- if .Values.metrics.enabled }}
+          command: ["nginx", "-c", "/etc/nginx-rendered/nginx.conf", "-g", "daemon off;"]
+          {{- else }}
+          command: ["nginx", "-c", "/etc/nginx-custom/nginx.conf", "-g", "daemon off;"]
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: 8081
+            {{- end }}
+              protocol: TCP
+          volumeMounts:
+            - name: conf
+              mountPath: /etc/nginx-custom
+              readOnly: true
+            {{- if .Values.metrics.enabled }}
+            - name: rendered
+              mountPath: /etc/nginx-rendered
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+          # Small on purpose: this process rewrites one header. The claw it
+          # fronts is the thing that needs memory.
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+          readinessProbe:
+            # tcpSocket AND NOT httpGet, on purpose. Through this proxy an
+            # unauthenticated request reaches the gateway and comes back 401 or
+            # 403, which is a perfectly healthy proxy in front of a perfectly
+            # healthy gateway. An httpGet probe treats anything outside 2xx-3xx
+            # as a failure, so it would hold the pod NotReady for ever and the
+            # Route would 503 with nothing actually wrong. What readiness can
+            # honestly assert here is that nginx accepted a connection.
+            tcpSocket: {port: 8080}
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            capabilities: {drop: ["ALL"]}
+            seccompProfile: {type: RuntimeDefault}
+      volumes:
+        - name: conf
+          configMap:
+            name: openshell-console-proxy
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.metrics.enabled }}
+        - name: metrics-token
+          secret:
+            secretName: {{ .Values.console.tokenSecretName | quote }}
+            # optional, for the same reason the initContainer tolerates a
+            # missing file: a required Secret holds the pod at
+            # CreateContainerConfigError and deadlocks the cold install.
+            optional: true
+        - name: rendered
+          emptyDir: {}
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openshell-console-proxy
+  namespace: {{ include "openshellTenant.ns" . }}
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+    app: openshell-console-proxy
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  selector:
+    app: openshell-console-proxy
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+    {{- if .Values.metrics.enabled }}
+    - name: metrics
+      port: 8081
+      targetPort: metrics
+      protocol: TCP
+    {{- end }}
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: openshell-console
+  namespace: {{ include "openshellTenant.ns" . }}
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+    app: openshell-console-proxy
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  # SINGLE DNS LABEL. The default ingress wildcard covers *.apps.<domain>,
+  # which matches one label only, so a two-label host is served but every
+  # browser marks it Not Secure. See openshellTenant.consoleHost.
+  host: {{ include "openshellTenant.consoleHost" . | quote }}
+  to:
+    kind: Service
+    name: openshell-console-proxy
+    weight: 100
+  port:
+    targetPort: http
+  tls:
+    # edge, so the router terminates TLS and forwards plain HTTP with the Host
+    # intact. The gateway speaks plaintext inside the cluster
+    # (server.disableTls), so passthrough or reencrypt would need a gateway
+    # certificate and the pkiInitJob this chart deliberately does not run --
+    # that job wants root and a hostPath, which restricted-v2 refuses.
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openshell-console-proxy
+  namespace: {{ include "openshellTenant.ns" . }}
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+    app: openshell-console-proxy
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+{{/*
+BOTH DIRECTIONS, and the egress half is the one that matters.
+
+Nothing in this namespace default-denies egress today -- every existing
+NetworkPolicy here selects `app: claw` or `app: claw-proxy` only -- so this
+proxy would have unrestricted egress with no policy at all. Selecting it here
+RESTRICTS it: once a pod is selected by an egress policy, only what is listed
+is permitted. So this pins the proxy to the gateway and DNS and nothing else,
+which is what a component whose entire job is rewriting one header should be
+able to reach.
+*/}}
+spec:
+  podSelector:
+    matchLabels:
+      app: openshell-console-proxy
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        # The ingress router. Its pods are hostNetwork, so they arrive from
+        # node IPs rather than from the cluster CIDR -- the namespace selectors
+        # are what match, and the host-network group is required as well as the
+        # ingress group for exactly that reason.
+        - namespaceSelector:
+            matchLabels:
+              policy-group.network.openshift.io/ingress: ""
+        - namespaceSelector:
+            matchLabels:
+              policy-group.network.openshift.io/host-network: ""
+      ports:
+        - port: 8080
+          protocol: TCP
+    {{- if .Values.metrics.enabled }}
+    # The metrics port, and ONLY from the collector's namespace. Kept as a
+    # separate `from`/`ports` pair rather than widening the rule above: the
+    # router must not reach 8081 (it carries an injected credential) and the
+    # collector has no reason to reach 8080.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.metrics.collectorNamespace }}
+      ports:
+        - port: 8081
+          protocol: TCP
+    {{- end }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.openshell.namespace | quote }}
+      ports:
+        - port: {{ .Values.openshell.gatewayPort }}
+          protocol: TCP
+    # DNS, or proxy_pass cannot resolve the gateway Service name and nginx
+    # fails at startup with "host not found in upstream".
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openshift-dns
+      ports:
+        - port: 5353
+          protocol: UDP
+        - port: 5353
+          protocol: TCP
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+{{- end }}

@@ -1,0 +1,10 @@
+apiVersion: v2
+name: openshell-console
+description: >-
+  The central OpenShell Console: one page listing every tenant's sandboxes and
+  the policy each one is running. Runs the upstream console image with
+  AUTH_DISABLED=true behind an OpenShift oauth-proxy sidecar, so sign-in is the
+  viewer's own OpenShift account and the cluster needs no second IdP.
+type: application
+version: 0.1.0
+appVersion: "0.1.5"

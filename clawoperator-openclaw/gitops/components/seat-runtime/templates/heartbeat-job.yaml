@@ -1,0 +1,220 @@
+{{/*
+JOB NAME CARRIES A CHECKSUM OF ITS INPUTS, and that is not cosmetic.
+
+Kubernetes Jobs are immutable. Change a value and Helm renders a new
+Job spec, but the object already on the cluster is NOT replaced -- Argo
+only deletes it when the hook next fires, which is not guaranteed to
+happen before the stale Job is seen as Complete. On s4p7f this is
+exactly what went wrong at 30 seats: the Application correctly carried
+seats.count 30 while the running Job still had SEAT_COUNT=1. It wrote
+one identity, reported Complete, and every login for seats 2-30 then
+failed -- with nothing anywhere saying the Job was out of date.
+
+A checksum in the NAME means a changed input is a different object, so
+it cannot be silently reused.
+*/}}
+{{- if .Values.heartbeat.muzzle }}
+{{/*
+Muzzle the heartbeat on every seat.
+
+THE RULE IS INVERTED, which is why this exists at all:
+
+  HEARTBEAT.md present, comments only -> "skipped: empty-heartbeat-file"
+  HEARTBEAT.md ABSENT                 -> built-in default prompt fires
+                                         every 30 min, ~40k tokens a poll,
+                                         per seat
+
+So the fix for "stop the heartbeat" is to WRITE a file, not delete one.
+Correlated 8/8 on rosa-tztnl. Every reset that wiped the workspace was
+therefore arming the thing it was trying to disable.
+
+Not the CLI: `system heartbeat disable` writes runtime state into
+state/openclaw.sqlite, which a reset wipes, so the heartbeat silently
+returns. The file is the durable control.
+
+Both paths are written because the gateway reads workspace/ and
+workspace/main/ depending on how the seat was scaffolded.
+
+Idempotent by construction: writing the same template twice is a no-op,
+so selfHeal re-running this costs nothing.
+*/}}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: seat-heartbeat
+  namespace: {{ .Values.seats.namespacePrefix }}1
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "0"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: seat-heartbeat
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "0"
+rules:
+  # namespaces, because the first guard in the script is
+  # `oc get namespace`. Leaving it out does not error visibly -- the
+  # guard just fails, every seat is "skipped", and the job reports
+  # success having done nothing. That is exactly what happened on the
+  # first run: muzzled=0 skipped=1.
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: seat-heartbeat
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "0"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: seat-heartbeat
+subjects:
+  - kind: ServiceAccount
+    name: seat-heartbeat
+    namespace: {{ .Values.seats.namespacePrefix }}1
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: seat-heartbeat-{{ printf "%v|%v|%v" .Chart.Version .Values.seats.count .Values.heartbeat.muzzle | sha256sum | trunc 8 }}
+  namespace: {{ .Values.seats.namespacePrefix }}1
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      serviceAccountName: seat-heartbeat
+      restartPolicy: Never
+      containers:
+        - name: heartbeat
+          image: image-registry.openshift-image-registry.svc:5000/openshift/cli:latest
+          env:
+            - name: SEAT_COUNT
+              value: {{ .Values.seats.count | quote }}
+            - name: NS_PREFIX
+              value: {{ .Values.seats.namespacePrefix | quote }}
+            - name: HOME_DIR
+              value: {{ .Values.paths.home | quote }}
+            - name: WAIT_POLLS
+              value: {{ .Values.paths.gatewayWaitPolls | quote }}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -uo pipefail   # not -e: count, do not abort on one seat
+
+              done_=0; skipped=0; declare -a FAILED=()
+
+              for n in $(seq 1 "$SEAT_COUNT"); do
+                ns="${NS_PREFIX}${n}"
+                if ! oc get namespace "$ns" >/dev/null 2>&1; then
+                  skipped=$((skipped+1)); continue
+                fi
+                # The gateway must be up to exec into. A seat whose pod is
+                # not ready yet is skipped, not failed -- the next sync
+                # will catch it, and failing here would red-flag the whole
+                # Application for one slow seat.
+                if ! oc get deploy instance -n "$ns" >/dev/null 2>&1; then
+                  skipped=$((skipped+1)); continue
+                fi
+                # WAIT for the gateway rather than skipping on the first
+                # look. A PostSync hook only runs when a sync happens, so
+                # "skip, the next sync will catch it" is wishful -- on a
+                # Synced application there is no next sync. Being patient
+                # here is the difference between converging and needing a
+                # human to re-sync. On a cold cluster the gateway appears
+                # minutes after this hook starts, and it cannot start at
+                # all until seat-keys has minted its credential.
+                ready=""
+                for w in $(seq 1 "$WAIT_POLLS"); do
+                  ready=$(oc get deploy instance -n "$ns" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)
+                  if [ "${ready:-0}" -ge 1 ] 2>/dev/null; then break; fi
+                  [ "$w" = "1" ] && echo "  $ns: waiting for the gateway"
+                  sleep 15
+                done
+                if [ "${ready:-0}" -lt 1 ] 2>/dev/null; then
+                  echo "  $ns: gateway never became ready"
+                  FAILED+=("$n"); continue
+                fi
+
+                if oc exec deployment/instance -n "$ns" -c gateway -- node -e '
+                    const fs = require("fs"), path = require("path");
+                    const HOME = process.env.HOME_DIR || "/home/node/.openclaw";
+                    const TPL =
+                      "<!-- Heartbeat template; comments-only content prevents scheduled heartbeat API calls. -->\n" +
+                      "\n" +
+                      "# Keep this file empty (or with only comments) to skip heartbeat API calls.\n" +
+                      "\n" +
+                      "# Add tasks below when you want the agent to check something periodically.\n";
+                    for (const hb of [HOME + "/workspace/HEARTBEAT.md",
+                                      HOME + "/workspace/main/HEARTBEAT.md"]) {
+                      try {
+                        fs.mkdirSync(path.dirname(hb), { recursive: true });
+                        fs.writeFileSync(hb, TPL);
+                      } catch (e) {}
+                    }
+                  ' >/dev/null 2>&1; then
+                  # VERIFY, never trust the exit code. Anything written into
+                  # a pod after creation lands unreliably at fleet scale.
+                  # VERIFY BOTH PATHS. Checking only the root one let this
+                  # fail silently on a 10-seat cluster: every
+                  # workspace/HEARTBEAT.md was present, the job went green,
+                  # and workspace/main/HEARTBEAT.md -- the one the UI agent
+                  # `main` reads -- was missing on every seat, leaving the
+                  # heartbeat ARMED at ~40k tokens a poll. The writer above
+                  # swallows errors in a catch(e){}, so its exit code proves
+                  # nothing.
+                  sizes=$(oc exec deployment/instance -n "$ns" -c gateway -- sh -c \
+                          'a=$(stat -c %s "'"${HOME_DIR}"'/workspace/HEARTBEAT.md" 2>/dev/null || echo 0); b=$(stat -c %s "'"${HOME_DIR}"'/workspace/main/HEARTBEAT.md" 2>/dev/null || echo 0); echo "$a $b"' 2>/dev/null || echo "0 0")
+                  size=$(echo "$sizes" | awk '{print $1}')
+                  size_main=$(echo "$sizes" | awk '{print $2}')
+                  if [ "${size:-0}" -gt 0 ] 2>/dev/null && [ "${size_main:-0}" -gt 0 ] 2>/dev/null; then
+                    done_=$((done_+1))
+                  else
+                    echo "  $ns: HEARTBEAT.md root=${size:-0}b main=${size_main:-0}b — a zero means that agent's heartbeat is still ARMED"; FAILED+=("$n")
+                  fi
+                else
+                  echo "  $ns: exec failed"; FAILED+=("$n")
+                fi
+              done
+
+              if [ "${#FAILED[@]}" -gt 0 ] && [ -n "${FAILED[0]:-}" ]; then
+                echo "retrying: ${FAILED[*]}"
+                for n in "${FAILED[@]}"; do
+                  ns="${NS_PREFIX}${n}"
+                  oc exec deployment/instance -n "$ns" -c gateway -- bash -lc \
+                    'mkdir -p "$HOME/.openclaw/workspace" && printf "%s\n" "<!-- Heartbeat template; comments-only content prevents scheduled heartbeat API calls. -->" > "$HOME/.openclaw/workspace/HEARTBEAT.md"' \
+                    >/dev/null 2>&1 && done_=$((done_+1))
+                done
+              fi
+
+              echo "muzzled=$done_ skipped=$skipped of $SEAT_COUNT seats"
+              echo "(a seat skipped because its gateway was not ready is picked up on the next sync)"
+          resources:
+            requests: {cpu: 20m, memory: 96Mi}
+            limits: {cpu: "1", memory: 512Mi}
+{{- end }}

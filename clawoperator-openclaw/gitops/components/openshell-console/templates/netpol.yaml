@@ -1,0 +1,49 @@
+{{- if .Values.networkPolicy.enabled }}
+---
+# Only the router reaches the Console, and only on the proxy's port.
+#
+# This is what keeps "the proxy is the sole network path to the BFF" true. Note
+# the BFF's own port is not listed and does not need to be: it is bound to
+# 127.0.0.1, so a NetworkPolicy is the second lock, not the first.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openshell-console-allow-ingress
+  namespace: {{ .Values.openshell.namespace }}
+  labels:
+    {{- include "console.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  podSelector:
+    matchLabels:
+      app: openshell-console
+  policyTypes:
+    - Ingress
+  ingress:
+    # SELECTED BY POLICY GROUP, NOT BY NAMESPACE NAME, and this is the whole
+    # reason the Route works.
+    #
+    # `kubernetes.io/metadata.name: openshift-ingress` looks right and fails on
+    # any cluster whose IngressController publishes with HostNetwork -- which is
+    # the default on bare metal and on the RHDP clusters this demo runs on.
+    # A host-networked router sends from the NODE's address, so the traffic is
+    # attributed to the openshift-HOST-NETWORK namespace and a selector naming
+    # openshift-ingress never matches it. The router then cannot reach the pod
+    # and the Route answers 503, with a 2/2 Running pod and correct Endpoints
+    # behind it. Measured on OCP 4.22 (cluster-dm7hf, 2026-12-02):
+    #   endpointPublishingStrategy {"hostNetwork":{...},"type":"HostNetwork"}
+    #   router-default pods hostNetwork=true, addresses 10.10.10.x
+    #
+    # policy-group.network.openshift.io/ingress is present on BOTH
+    # openshift-ingress and openshift-host-network, so one selector covers the
+    # pod-networked and host-networked cases without the chart having to know
+    # which the cluster uses.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              {{ .Values.networkPolicy.ingressPolicyGroupLabel }}: ""
+      ports:
+        - protocol: TCP
+          port: {{ .Values.authProxy.port }}
+{{- end }}

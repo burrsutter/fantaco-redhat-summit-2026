@@ -1,0 +1,178 @@
+{{- if eq .Values.openshell.workspaceMode "operator" }}
+{{/*
+================================================================
+WHAT THE GATEWAY NEEDS IN *THIS* NAMESPACE TO RUN A SANDBOX HERE.
+================================================================
+
+Rendered only in `operator` workspace mode, where a workspace maps onto a
+pre-provisioned namespace -- this tenant's own -- instead of the one shared
+platform namespace. See ADR A10 (amended) and cluster/values.yaml
+components.openshell.workspaceMode.
+
+WHY THIS FILE HAS TO EXIST AT ALL. The gateway chart creates these same four
+objects, but only for the single shared namespace: its
+templates/role.yaml is gated `eq workspaceMode "shared"`, and its
+workspaceResources block targets `sandboxNamespace`. In operator mode the
+gateway's SANDBOX rules move to the cluster-scoped ClusterRole automatically
+(templates/clusterrole.yaml, `ne workspaceMode "shared"`), so the RBAC that
+lets it reconcile a Sandbox is handled -- but the per-namespace pieces are
+not, because upstream expects each allowed namespace to be prepared by the
+separate `openshell-workspace` chart.
+
+THESE ARE A TRANSCRIPTION OF THAT CHART AT v0.1.9, deliberately rather than a
+dependency, for two reasons. A tenant Application sourcing
+github.com/NVIDIA/OpenShell would have to be added to the tenant AppProject's
+sourceRepos, which is a shared object every tenant uses; and this chart
+already renders the tenant's policy and config itself, so one more small set
+of objects keeps the tenant to a single Application.
+
+THE COST OF TRANSCRIBING IS DRIFT, so it is pinned and checkable: the rules
+below are copied from deploy/helm/openshell-workspace/templates/{role,
+rolebinding,networkpolicy,serviceaccount}.yaml at tag v0.1.9. When
+components.openshell.gatewayRevision moves, re-read those four files and
+diff them against this one. A missing verb here does not fail at sync; it
+fails later, as a sandbox that never leaves ConfigurationPending.
+*/}}
+{{- $gwNs := .Values.openshell.namespace }}
+{{- $gwSa := .Values.openshell.gatewaySaName }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.openshell.sandboxSaName | quote }}
+  namespace: {{ include "openshellTenant.ns" . }}
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+    app.kubernetes.io/name: openshell-workspace
+  annotations:
+    # Before the gateway can place a sandbox pod here, the pod's own
+    # ServiceAccount has to exist here. Wave 0: everything else waits on it.
+    argocd.argoproj.io/sync-wave: "0"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openshell-workspace-sandbox
+  namespace: {{ include "openshellTenant.ns" . }}
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+    app.kubernetes.io/name: openshell-workspace
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+rules:
+  # NOT INCLUDED: persistentvolumeclaims get, which the upstream chart adds
+  # only when gateway.allowDriverConfig is true. The gateway runs
+  # allow_driver_config = false (measured in its live gateway.toml), so
+  # granting it here would be a permission with no caller.
+  - apiGroups:
+      - agents.x-k8s.io
+    resources:
+      - sandboxes
+      - sandboxes/status
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - patch
+      - update
+      - watch
+  - apiGroups:
+      - ""
+    resources:
+      - events
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - create
+      - delete
+      - get
+      # `list` is not redundant next to `get`: the controller identifies
+      # leftover workload pods by owner UID, which needs a list.
+      - list
+      - patch
+      - watch
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["create", "get"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create", "get"]
+  # Generation-scoped sandbox bootstrap Secrets. `create` and `delete` only --
+  # the gateway writes these and never reads them back.
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    verbs:
+      - create
+      - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openshell-workspace-sandbox
+  namespace: {{ include "openshellTenant.ns" . }}
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+    app.kubernetes.io/name: openshell-workspace
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: openshell-workspace-sandbox
+subjects:
+  # THE GATEWAY'S OWN ServiceAccount, reaching in from the platform namespace.
+  # Nothing in this namespace uses this binding; it exists so that something
+  # outside it may act here, which is the whole point of operator mode.
+  - kind: ServiceAccount
+    name: {{ $gwSa | quote }}
+    namespace: {{ $gwNs | quote }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openshell-workspace-sandbox-ssh
+  namespace: {{ include "openshellTenant.ns" . }}
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+    app.kubernetes.io/name: openshell-workspace
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+{{/*
+SSH ingress on 2222, from the gateway pods only.
+
+This is the one object here that RESTRICTS rather than grants, and it is worth
+keeping even though this demo never uses `openshell sandbox ssh`: selecting a
+pod with an Ingress policy denies every other source to it. Dropping it would
+leave sandbox SSH open to the whole cluster network in this namespace.
+
+It selects on openshell.ai/managed-by, which the gateway stamps on the pods it
+creates -- so it applies to sandboxes and to nothing else the seat runs here.
+*/}}
+spec:
+  podSelector:
+    matchLabels:
+      openshell.ai/managed-by: openshell
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gwNs | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openshell
+              app.kubernetes.io/instance: openshell
+      ports:
+        - protocol: TCP
+          port: 2222
+{{- end }}

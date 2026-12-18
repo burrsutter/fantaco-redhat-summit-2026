@@ -1,0 +1,5 @@
+apiVersion: v2
+name: broker-refresh
+description: Register this cluster's seats in the session broker's pool
+type: application
+version: 0.1.0

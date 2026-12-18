@@ -1,0 +1,112 @@
+# The central OpenShell Console.
+#
+# WHY NOT THE UPSTREAM HELM CHART. oci://quay.io/ai-openshell/charts/console
+# cannot render without an OIDC issuer: _helpers.tpl fails on a missing
+# oidc.issuer or oidc.existingSecret, the oauth2-proxy sidecar is unconditional,
+# and AUTH_DISABLED is hardcoded to "false" in its Deployment template. Using it
+# would mean standing up Keycloak, importing a realm, minting a client secret and
+# creating a user per tenant -- an IdP, for a demo whose point is sandbox policy.
+#
+# So this chart runs the same published image with AUTH_DISABLED=true bound to
+# loopback, and puts OpenShift's own oauth-proxy in front. The trade is explicit
+# and documented in ADR: there is NO per-user identity. Everyone who passes
+# oauth-proxy is a platform admin in the Console, and the per-workspace
+# separation on the page is data, not enforcement.
+#
+# ONE DASHBOARD SEES ONE GATEWAY. That is upstream ADR 0001, not a gap: the BFF
+# takes a single -gateway-url and there is no gateway picker. Which is why this
+# demo runs ONE central gateway with a workspace per tenant, rather than a
+# gateway per tenant.
+
+openshell:
+  # Must match components/openshell. The console and the gateway share a
+  # namespace so the bare Service name resolves.
+  namespace: "openshell"
+  gatewayService: "openshell"
+  gatewayPort: 8080
+
+# The image the cookie-minting hook runs in. It needs `oc` and base64, NOT the
+# proxy -- using authProxy.image here was a real bug: it coupled a one-shot
+# Job to the proxy's image for no reason, and broke the Job when that tag was
+# wrong even though the Job never runs a proxy.
+cliImage: "image-registry.openshift-image-registry.svc:5000/openshift/cli:latest"
+
+console:
+  # A 0.1.x console serves any 0.1.x gateway -- the patch numbers play no part
+  # (upstream ADR 0005). Keep the minor in step with the gateway chart.
+  image: "quay.io/ai-openshell/console:0.1.5"
+  # Loopback only. The container listens on 127.0.0.1 so the ONLY network path
+  # to the BFF is the proxy: the BFF never authenticates or authorizes, so
+  # exposing its port directly would be an unauthenticated gateway admin API.
+  port: 8080
+  # Shown in the UI's sign-out. oauth-proxy's path, not oauth2-proxy's default.
+  logoutURL: "/oauth2/sign_out"
+  # Policy proposals: the dashboard's "Proposals" tab. The console gates the
+  # draft-policy RPCs behind this one env var, and its own empty state is the
+  # only place that says so: "This dashboard was started with the draft-policy
+  # feature disabled, so no proposals are read."
+  #
+  # MEASURED on cluster-z5spv 2026-12-09, because the symptom points at the
+  # wrong layer: with this unset, the Proposals tab is empty for EVERY sandbox
+  # no matter how much was denied. Seat x87dt had six denied hosts in its
+  # supervisor log (openrouter.ai, www.bbc.co.uk, fanta.com, coca-cola.com and
+  # two more) and the tab still showed nothing, which reads as "denials are not
+  # being recorded" when they are. The recording never depended on this: the
+  # supervisor writes every decision to its OCSF log either way. This only
+  # decides whether the dashboard turns those denials into reviewable rule
+  # proposals.
+  featureDraftPolicy: true
+
+authProxy:
+  # OpenShift's oauth-proxy, which speaks to the cluster's own OAuth server.
+  #
+  # The imagestream is tried first because this repo already depends on
+  # openshift/cli the same way and it needs no pull credentials. If a cluster
+  # has no oauth-proxy imagestream, set this to
+  # registry.redhat.io/openshift4/ose-oauth-proxy:latest -- the cluster's global
+  # pull secret already covers registry.redhat.io.
+  # v4.4, NOT latest, AND THAT IS NOT A TYPO.
+  #
+  # OpenShift ships an `oauth-proxy` imagestream in the openshift namespace
+  # whose ONLY tag is v4.4 -- there is no `latest`. Referencing :latest fails
+  # with `reading manifest latest in .../openshift/oauth-proxy: manifest
+  # unknown`, which looks like a registry outage rather than a bad tag.
+  # Measured on OCP 4.22 (cluster-dm7hf, 2026-12-02); the tag has been v4.4
+  # across 4.x for years. Confirm with:
+  #   oc get imagestream oauth-proxy -n openshift -o jsonpath='{.spec.tags[*].name}'
+  #
+  # The in-cluster imagestream is preferred over
+  # registry.redhat.io/openshift4/ose-oauth-proxy-rhel9 so the pod needs no
+  # egress and no pull secret.
+  image: "image-registry.openshift-image-registry.svc:5000/openshift/oauth-proxy:v4.4"
+  port: 4180
+  # Who gets in. A SubjectAccessReview against the platform namespace, so the
+  # answer is the cluster's own RBAC rather than a second list to maintain:
+  # anyone who can read Services in the openshell namespace. Cluster admins
+  # pass; an unprivileged user does not.
+  #
+  # Set to "" to admit any authenticated OpenShift user.
+  sar: '{"namespace":"openshell","resource":"services","verb":"get"}'
+  cookieSecretName: "openshell-console-cookie"
+
+route:
+  enabled: true
+  # Empty lets the router derive openshell-console-<namespace>.<apps domain>.
+  host: ""
+  # edge, matching the upstream chart's own default and the gateway's plaintext
+  # choice: TLS terminates at the router and the hop to the pod stays inside the
+  # SDN. reencrypt is the alternative and needs the service CA plumbed into
+  # destinationCACertificate, which is a second thing to get wrong.
+  termination: "edge"
+  # The terminal is a WebSocket and a sandbox delete takes about 30s, so the
+  # router defaults are too short. These are the Console's own documented values.
+  timeout: "300s"
+  timeoutTunnel: "1h"
+
+networkPolicy:
+  enabled: true
+  # Where the router's data-plane pods run.
+  # The LABEL that identifies router namespaces, not a namespace name. See
+  # templates/netpol.yaml: this matches openshift-ingress and
+  # openshift-host-network both, so a host-networked router is admitted too.
+  ingressPolicyGroupLabel: "policy-group.network.openshift.io/ingress"

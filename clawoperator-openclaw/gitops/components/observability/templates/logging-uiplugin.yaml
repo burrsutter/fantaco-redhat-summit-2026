@@ -1,0 +1,104 @@
+{{- if .Values.observability.loki.uiPlugin }}
+{{/*
+The "Logs" tab in the console. Without this the LokiStack is healthy,
+logs are queryable through the gateway, and there is simply no tab —
+which reads as "logging is broken" rather than "the plugin is absent".
+deploy-logs-loki.sh section 18 has always created it; GitOps never did.
+
+Applied by a hook Job, not as a plain manifest, because the UIPlugin CRD
+is registered by the Cluster Observability Operator and can take up to
+420s to appear after its CSV reports Succeeded. Argo would try at sync
+time and fail with "no matches for kind".
+
+The wait asks for the CRD BY NAME. `oc api-resources | grep` makes oc
+die of SIGPIPE on the match and, under pipefail, reports a successful
+match as a failure — the loop then burns the full timeout with the CRD
+already present.
+*/}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: logging-uiplugin
+  namespace: {{ .Values.observability.loki.namespace | default "openshift-logging" }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: logging-uiplugin
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+rules:
+  - apiGroups: ["observability.openshift.io"]
+    resources: ["uiplugins"]
+    verbs: ["get", "list", "create", "patch", "update"]
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: logging-uiplugin
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: logging-uiplugin
+subjects:
+  - kind: ServiceAccount
+    name: logging-uiplugin
+    namespace: {{ .Values.observability.loki.namespace | default "openshift-logging" }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: logging-uiplugin
+  namespace: {{ .Values.observability.loki.namespace | default "openshift-logging" }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "10"
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      serviceAccountName: logging-uiplugin
+      restartPolicy: Never
+      containers:
+        - name: apply
+          image: image-registry.openshift-image-registry.svc:5000/openshift/cli:latest
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -uo pipefail
+              for i in $(seq 1 30); do
+                if oc get crd uiplugins.observability.openshift.io >/dev/null 2>&1; then break; fi
+                [ "$i" = "1" ] && echo "waiting for the UIPlugin CRD (COO installing)"
+                sleep 15
+              done
+              if ! oc get crd uiplugins.observability.openshift.io >/dev/null 2>&1; then
+                echo "ERROR: UIPlugin CRD never registered; no Logs tab." >&2
+                exit 1
+              fi
+              oc apply -f - <<'YAML'
+              apiVersion: observability.openshift.io/v1alpha1
+              kind: UIPlugin
+              metadata:
+                name: logging
+              spec:
+                type: Logging
+                logging:
+                  lokiStack:
+                    name: {{ .Values.observability.loki.stackName | default "logging-loki" }}
+                  logsLimit: {{ .Values.observability.loki.logsLimit | default 50 }}
+              YAML
+              echo "UIPlugin applied"
+{{- end }}

@@ -1,0 +1,264 @@
+{{/*
+Create the PipelineRun from a hook, not from git.
+
+WHY. OpenShift GitOps ships a default exclusion:
+
+    - apiGroups: [tekton.dev]
+      kinds: [TaskRun, PipelineRun]
+
+so a PipelineRun committed to git is IGNORED. Not rejected -- ignored.
+Argo renders it, skips it, reports the Application Synced/Healthy, and
+the broker then fails to pull an image nobody built. Confirmed present
+in argocd-cm on this cluster.
+
+The alternatives were removing the exclusion (cluster-wide Argo config,
+fighting a deliberate Red Hat default) or dropping Tekton for a
+BuildConfig. Creating the run from a Job keeps the exclusion intact and
+keeps Pipelines in the story.
+
+It also gives us something a sync wave could not: the Job WAITS for the
+build and fails loudly if it does not succeed, so the broker is not
+deployed against an image that was never pushed.
+
+Idempotent: if the ImageStream tag already exists, no build is started.
+A rebuild is `oc delete istag session-broker:latest` then re-sync.
+*/}}
+{{- $archive := printf "%s/archive/refs/heads/%s.tar.gz" (trimSuffix ".git" .Values.build.repoUrl) .Values.build.revision }}
+{{- $image := printf "image-registry.openshift-image-registry.svc:5000/%s/%s:%s" .Values.build.namespace .Values.build.imageStream .Values.build.tag }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: broker-build-runner
+  namespace: {{ .Values.build.namespace }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "0"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: broker-build-runner
+  namespace: {{ .Values.build.namespace }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "0"
+rules:
+  - apiGroups: ["tekton.dev"]
+    # patch/update as well as create: this hook re-runs, and `oc apply`
+    # against an existing Pipeline is a patch, not a create.
+    resources: ["pipelineruns", "pipelines", "taskruns"]
+    verbs: ["get", "list", "create", "watch", "patch", "update"]
+  - apiGroups: [""]
+    # the Pipeline definition travels as a ConfigMap, see pipeline.yaml
+    resources: ["configmaps"]
+    verbs: ["get", "list"]
+  - apiGroups: ["image.openshift.io"]
+    resources: ["imagestreams", "imagestreamtags"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: broker-build-runner
+  namespace: {{ .Values.build.namespace }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "0"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: broker-build-runner
+subjects:
+  - kind: ServiceAccount
+    name: broker-build-runner
+    namespace: {{ .Values.build.namespace }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: broker-build-run
+  namespace: {{ .Values.build.namespace }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  backoffLimit: 1
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      serviceAccountName: broker-build-runner
+      restartPolicy: Never
+      containers:
+        - name: run
+          image: image-registry.openshift-image-registry.svc:5000/openshift/cli:latest
+          env:
+            - name: NS
+              value: {{ .Values.build.namespace | quote }}
+            - name: ARCHIVE
+              value: {{ $archive | quote }}
+            - name: CONTEXT_PATH
+              value: {{ .Values.build.contextPath | quote }}
+            - name: CONTAINERFILE
+              value: {{ .Values.build.containerfile | quote }}
+            - name: IMAGE
+              value: {{ $image | quote }}
+            - name: ISTREAM
+              value: {{ .Values.build.imageStream | quote }}
+            - name: TAG
+              value: {{ .Values.build.tag | quote }}
+            - name: WAIT_POLLS
+              value: {{ .Values.build.waitPolls | quote }}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -uo pipefail
+
+              # Already built? Then nothing to do. Without this the hook
+              # would rebuild on every sync, and selfHeal syncs often.
+              if oc get istag "${ISTREAM}:${TAG}" -n "$NS" >/dev/null 2>&1; then
+                echo "${ISTREAM}:${TAG} already exists; not rebuilding."
+                echo "To force one: oc delete istag ${ISTREAM}:${TAG} -n $NS, then re-sync."
+                exit 0
+              fi
+
+              # Wait for the Tekton CRDs, then create the Pipeline ourselves
+              # from the broker-build-pipeline ConfigMap.
+              #
+              # The Pipeline used to live in git. Argo cannot apply a
+              # tekton.dev object before the operator registers its CRDs, and
+              # neither sync-wave 5 nor SkipDryRunOnMissingResource was
+              # enough: on cluster-sdglg (2026-11-28) Argo reported the
+              # Pipeline Synced and Healthy while the object did not exist,
+              # this job timed out, no image was built, and session-broker
+              # sat in ImagePullBackOff behind a green Application.
+              #
+              # Waiting here works because this is a PostSync hook that can
+              # actually block. Ask for the CRD by name -- `oc api-resources
+              # | grep` makes oc die of SIGPIPE on the match and, under
+              # pipefail, reports a success as a failure.
+              # Probe the CRD with a NAMESPACED list, not `oc get crd`:
+              # CRDs are cluster-scoped and this hook only has a Role, so
+              # `oc get crd` would fail Forbidden and the loop would spin to
+              # timeout for the wrong reason. A namespaced list of a
+              # registered type returns empty and exits 0; an unregistered
+              # one errors with "server doesn't have a resource type".
+              for i in $(seq 1 "$WAIT_POLLS"); do
+                if oc get pipelines.tekton.dev -n "$NS" >/dev/null 2>&1; then break; fi
+                [ "$i" = "1" ] && echo "waiting for tekton.dev CRDs (Pipelines operator installing)"
+                sleep 15
+              done
+              if ! oc get pipelines.tekton.dev -n "$NS" >/dev/null 2>&1; then
+                echo "ERROR: tekton.dev/pipelines is not a registered type." >&2
+                echo "Is the OpenShift Pipelines operator installed?" >&2
+                exit 1
+              fi
+
+              # The CRD exists but the Tekton webhook may not be serving yet;
+              # a create against a dead webhook fails with a connection error
+              # that reads nothing like "not ready". Retry rather than fail.
+              for i in $(seq 1 "$WAIT_POLLS"); do
+                if oc get configmap broker-build-pipeline -n "$NS" \
+                     -o jsonpath='{.data.pipeline\.yaml}' 2>/dev/null \
+                     | oc apply -n "$NS" -f - >/dev/null 2>&1; then
+                  echo "Pipeline broker-build applied"
+                  break
+                fi
+                [ "$i" = "1" ] && echo "waiting for the Tekton webhook to accept the Pipeline"
+                sleep 15
+              done
+              # ALWAYS fully qualify tekton.dev here. RHOAI installs Kubeflow
+              # Pipelines, which registers its own namespaced `pipelines` /
+              # kind Pipeline, and the short name resolves to THAT:
+              #   oc get pipeline broker-build
+              #     -> Error: pipelines.pipelines.kubeflow.org "broker-build" not found
+              # while the Tekton object exists perfectly well. On cluster-d6vfx
+              # the apply succeeded, this check then failed, the Job exhausted
+              # its backoff and never created the PipelineRun — so no image was
+              # built and session-broker stayed in ImagePullBackOff.
+              # An unqualified `oc get pipeline` with no name is worse: it
+              # returns Kubeflow's EMPTY LIST and exits 0, which reads as
+              # "Tekton has no Pipeline" and is how this was misdiagnosed.
+              if ! oc get pipelines.tekton.dev broker-build -n "$NS" >/dev/null 2>&1; then
+                echo "ERROR: could not create Pipeline broker-build." >&2
+                echo "CRD is present, so this is the Tekton webhook or RBAC." >&2
+                oc get configmap broker-build-pipeline -n "$NS" \
+                  -o jsonpath='{.data.pipeline\.yaml}' 2>/dev/null \
+                  | oc apply -n "$NS" -f - 2>&1 | tail -5 >&2
+                exit 1
+              fi
+
+              # The operator creates the 'pipeline' SA per namespace and
+              # binds it to the SCC buildah needs. Running before it
+              # exists fails in a way that reads like an SCC problem.
+              for i in $(seq 1 40); do
+                if oc get sa pipeline -n "$NS" >/dev/null 2>&1; then break; fi
+                [ "$i" = "1" ] && echo "waiting for the pipeline ServiceAccount"
+                sleep 15
+              done
+
+              RUN="broker-build-$(date +%s)"
+              cat <<EOF | oc create -f - || exit 1
+              apiVersion: tekton.dev/v1
+              kind: PipelineRun
+              metadata:
+                name: ${RUN}
+                namespace: ${NS}
+              spec:
+                taskRunTemplate:
+                  serviceAccountName: pipeline
+                pipelineRef:
+                  name: broker-build
+                params:
+                  - name: archive
+                    value: "${ARCHIVE}"
+                  - name: contextPath
+                    value: "${CONTEXT_PATH}"
+                  - name: containerfile
+                    value: "${CONTAINERFILE}"
+                  - name: image
+                    value: "${IMAGE}"
+                workspaces:
+                  - name: source
+                    volumeClaimTemplate:
+                      spec:
+                        accessModes: [ReadWriteOnce]
+                        resources:
+                          requests:
+                            storage: 2Gi
+              EOF
+              echo "started PipelineRun ${RUN}"
+
+              for i in $(seq 1 "$WAIT_POLLS"); do
+                S=$(oc get pipelineruns.tekton.dev "$RUN" -n "$NS" \
+                     -o jsonpath='{.status.conditions[?(@.type=="Succeeded")].status}' 2>/dev/null || true)
+                case "$S" in
+                  True)  echo "build succeeded"
+                         oc get istag "${ISTREAM}:${TAG}" -n "$NS" >/dev/null 2>&1 \
+                           && { echo "image present: ${ISTREAM}:${TAG}"; exit 0; }
+                         echo "ERROR: run succeeded but no image tag -- did the push target the right registry?" >&2
+                         exit 1 ;;
+                  False) echo "ERROR: PipelineRun ${RUN} failed:" >&2
+                         oc get pipelineruns.tekton.dev "$RUN" -n "$NS" \
+                           -o jsonpath='{.status.conditions[?(@.type=="Succeeded")].message}{"\n"}' >&2
+                         exit 1 ;;
+                esac
+                [ $((i % 8)) = 0 ] && echo "  still building ($((i*15))s)"
+                sleep 15
+              done
+              echo "ERROR: build did not finish within $((WAIT_POLLS*15))s" >&2
+              exit 1
+          resources:
+            requests: {cpu: 20m, memory: 96Mi}
+            limits: {cpu: "1", memory: 512Mi}

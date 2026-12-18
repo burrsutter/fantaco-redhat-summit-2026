@@ -1,0 +1,804 @@
+# OpenClaw on OpenShift — GitOps values.
+#
+# One file. Every knob the scripts take as an environment variable or a
+# positional seat range lives here instead.
+#
+# This is the declarative half of QUICKSTART Section A. Read
+# gitops/README.md for the four things that deliberately stay imperative;
+# none of them are omissions.
+
+# ============================================================
+# Where ArgoCD reads the charts from
+# ============================================================
+#
+# When ordered through RHDP, the field-content workload OVERRIDES
+# gitops.repoURL / revision / path with what you typed in the order
+# form. Note the casing: RHDP sets repoURL, we default repoUrl, and
+# templates/_helpers.tpl coalesces them in that order. So a branch
+# ordered on demo.redhat.com is automatically the branch every child
+# Application reads from — nothing here needs editing per order.
+gitops:
+  # Standalone default, used when nothing is injected. Every child
+  # Application reads this, so it has to name a branch that actually
+  # carries the chart — main does not yet. Change it here and in
+  # bootstrap/root-application.yaml when the tree merges.
+  repoUrl: "https://github.com/blues-man/fantaco-redhat-summit-2026.git"
+  revision: "feat/gitops-openclaw-demo"
+  # Path to this chart inside the repo.
+  basePath: "clawoperator-openclaw/gitops"
+  # RHDP injects these two; leave empty.
+  repoURL: ""
+  path: ""
+  # Path to the pre-existing FantaCo charts inside the repo. These are
+  # the same charts 4-deploy-fantaco-backends.sh renders; not copied.
+  fantacoChartPath: "helm"
+
+# ============================================================
+# Injected by RHDP — leave these alone
+# ============================================================
+#
+# The shape is fixed by roles/ocp4_workload_field_content. Overriding
+# them here only affects a standalone install.
+
+# Set by ticking "Enable LiteMaaS/MaaS API Keys" on the order form. The
+# virtual key RHDP mints IS this demo's upstream credential: it feeds
+# maas.upstreamApiKey, and litemaas.apiUrl / .model feed the rest of the
+# chain. Without it the MaaS CRs reach Ready and the first real
+# inference fails — see components/maas/templates/model-chain.yaml.
+#
+# It EXPIRES. The order form's duration dropdown (7d / 30d / …) is the
+# life of the whole demo's inference, not just of a login.
+litemaas:
+  enabled: false
+  apiUrl: ""
+  apiKey: ""
+  model: ""
+
+# Cluster GUID, injected at the TOP LEVEL by the catalog item — not
+# under deployer. Seeds deterministic database passwords.
+guid: ""
+
+# Which bases the order form installed for you.
+bases:
+  virt: false
+  # Tick "RHOAI base" on the order form and RHDP installs the operator
+  # itself. This chart then skips the Subscription but STILL applies the
+  # DataScienceCluster, because the demo needs a specific component set
+  # (aigateway + modelsAsAService, mlflowoperator, mcplifecycle,
+  # modelregistry, ogx, trustyai) that the generic base does not enable.
+  rhoai: false
+  aap: false
+
+# num_users from the order form. Used as the seat count unless
+# seats.count is set explicitly.
+user:
+  count: 0
+
+argocd:
+  namespace: openshift-gitops
+  # Standalone default. The RHDP field-content workload overrides this to
+  # "deployed" so child Applications stay out of the catalog list.
+  project: default
+
+# ============================================================
+# Injected by AgnosticV at order time — do not commit real values
+# ============================================================
+deployer:
+  # Cluster GUID. Used for the broker audience hostname and userinfo.
+  guid: ""
+  # Cluster apps domain, e.g. apps.cluster-abcde.abcde.sandbox.opentlc.com
+  domain: ""
+  apiUrl: ""
+
+# ============================================================
+# Seats
+# ============================================================
+seats:
+  # The single number that replaces every `./script.sh <start> <end>`.
+  #
+  # Leave 0 to take the order form's number of users. Set it to pin a
+  # seat count regardless of how many users were ordered.
+  #
+  # 0 = take the count from the order form (multi_user.num_users, then
+  # user.count). That is the shape we want long term: RHDP decides how
+  # many seats, the chart follows.
+  #
+  # It was pinned to 1 while the hooks were unproven, deliberately --
+  # at 30 seats a genuine bug and ordinary scheduling pressure look
+  # identical in the logs. All four hooks have now run clean at 1 seat
+  # on s4p7f, so the pin comes off.
+  #
+  # Sizing, measured: 11 pods and 2.66 GiB per seat. 30 seats is ~330
+  # pods and ~80 GiB, against 1750 slots and 412 GiB on this cluster.
+  count: 0
+  namespacePrefix: "agentic-user"
+  # OpenShift username prefix for the claw-user RoleBinding.
+  #
+  # "agentic-user", NOT "user". QUICKSTART invokes 0-admin-setup.sh as
+  # `USER_PREFIX=agentic-user`, and create-seat-users.sh names the
+  # htpasswd identities agentic-user<N>. A prefix of "user" binds
+  # claw-user to identities that never exist, and does it silently: the
+  # RoleBindings apply cleanly and nobody can use them.
+  userPrefix: "agentic-user"
+
+  # The Route attendees use, claw-<code>-user<N>.<apps domain>, plus the
+  # matching Control UI allowed origin. Without it preflight fails four
+  # checks and the broker has nothing to hand out.
+  audienceRoute: true
+  # Empty derives a stable 5-char code from the GUID rather than the
+  # random one audience-reset.sh keeps in .state -- a value that changed
+  # on every render would hand out a new URL and invalidate the QR code
+  # on every sync. Pin it if the broker has already issued one.
+  audienceCode: ""
+
+  # EVERY SEAT'S CLAW RUNS IN AN OPENSHELL SANDBOX instead of on the
+  # claw-operator. Needs components.openshell.enabled.
+  #
+  # ONE KNOB, THREE READERS, which is the point: components/seat reads it as
+  # seat.sandboxed and skips the Claw CR, the audience Route, the
+  # NetworkPolicies and the ServiceMonitor; the seats-openshell
+  # ApplicationSet reads it as its own on/off; and both read it from HERE, so
+  # a seat can never end up with an operator Console and a sandboxed one at
+  # once -- two URLs for one claw, one of them unsandboxed.
+  #
+  # TRUE IS THE DEFAULT, because the claw-operator path is gone -- Natale,
+  # 11 Dec 2026. There is no point introducing GitOps around a path that is
+  # being retired, so false remains only for comparing against the old
+  # shape and nothing is being kept working on that side.
+  #
+  # NOT A LIVE-SAFE FLIP on a running fleet, in EITHER direction.
+  # false -> true prunes the operator claws and provisions sandboxes from
+  # scratch, so every seat's conversation history and workspace go with it.
+  # true -> false is worse: the seats-openshell ApplicationSet carries
+  # prune: false, so each seat's Console and Route are left standing while
+  # the seat chart creates a Claw CR beside them -- two URLs for one
+  # attendee, one of them unsandboxed.
+  #
+  # seat-runtime and claw-operator both stop rendering when this is on, and
+  # they read it from HERE rather than from their own flags, so no pair of
+  # values can disagree about which path the cluster is on.
+  sandboxed: true
+
+  # The seat login password, ONE value for all seats.
+  #
+  # Deliberately independent of which identity provider supplies the
+  # seats, because two different providers can offer the same
+  # credential and the chart only cares that it knows it:
+  #
+  #   RHDP users  (the long-term shape) set userPrefix: user, leave
+  #               seatIdentities off, and put the password you chose
+  #               for the order-form users here.
+  #   htpasswd    (today) set userPrefix: agentic-user and
+  #               seatIdentities.enabled: true; the component mints the
+  #               identities using this password.
+  #
+  # Empty derives one from the GUID. Minting a MaaS key AS the seat
+  # needs this; without any password, asSeat degrades to false and
+  # usage collapses into one cluster-admin row.
+  #
+  # One shared password means any attendee can log in as any other
+  # seat. Right for a workshop, wrong for anything outliving it.
+  password: ""
+
+  # List each seat under Projects in the RHOAI dashboard. Needs
+  # opendatahub.io/dashboard=true on the namespace; without it a seat is
+  # invisible there even with everything running. At fleet scale this
+  # means N projects in the list, which is the intent.
+  labelAsAiProject: true
+  # Let each seat use the RHOAI MLflow prompt registry (a dedicated
+  # label, independent of the dashboard one).
+  mlflowWorkspace: true
+
+  # What each seat exports to the shared trace collector. Where it
+  # exports is derived from components.tracing, not set here, so the
+  # two cannot drift apart.
+  tracing:
+    enabled: true
+    # 1 = every request. The demo's traffic is a handful of prompts per
+    # seat; sampling it would mostly mean an attendee asking a question
+    # and finding no trace.
+    sampleRate: 1
+    # Prompts and completions in the span bodies. This is the whole
+    # point of showing MLflow at all -- off, the UI lists model calls
+    # with empty Request and Response columns.
+    captureContent: true
+    # The system prompt is long, identical across seats, and repeats on
+    # every span.
+    captureSystemPrompt: false
+
+  # ResourceQuota per seat. Measured footprint is 11 pods / 0.57 CPU /
+  # 2.66 GiB; these carry ~40% headroom and exist to stop one runaway seat
+  # starving the rest.
+  quota:
+    requestsCpu: "3"
+    requestsMemory: "4Gi"
+    limitsCpu: "8"
+    limitsMemory: "10Gi"
+    pods: "16"
+
+# ============================================================
+# Images
+# ============================================================
+images:
+  # The MLflow prompt-preview patched gateway. Not in the project org.
+  openclaw: "quay.io/bluesman/openclaw:2026.6.35-mlflow-preview8"
+
+  # QUAY, as of 0f6584e (19 Nov). This flipped twice in one day and the
+  # history is the point: quay originally carried its own 2026-10-23
+  # rebuild under the same tags, NOT a copy of Hub, and its three
+  # mcp-server-* images lacked the httpx their own code imports --
+  # ~298 MCP pods crashlooped with ModuleNotFoundError (4d17d95 reverted
+  # to Hub for that reason). quay has since been republished from the
+  # known-good Hub builds, with the October ones preserved as
+  # <tag>-20261023, and verified by RUNNING each image
+  # (`python3 -c 'import httpx'`) rather than by checking it exists.
+  #
+  # The lesson worth keeping: matching names and tags say nothing about
+  # content. If you switch registries again, run the image.
+  #
+  # The other docker.io/burrsutter images in these charts belong to a
+  # different demo and are deliberately left alone.
+  #
+  # Above ~60 seats, mirror into the cluster registry instead of raising
+  # this: 100 namespaces pulling six images exhausts Docker Hub's anonymous
+  # limit around seat 62, and it presents as a broken demo, not a quota
+  # error. Run ../mirror-fantaco-images.sh, then set both prefixes to
+  # image-registry.openshift-image-registry.svc:5000/<mirror-namespace>.
+  # QUAY. Settled 2026-11-20, after the six repos were made public.
+  #
+  # This prefix moved four times in two days, so the evidence matters
+  # more than the answer:
+  #   1. -> quay, on the assumption it mirrored Hub.
+  #   2. -> Hub (4d17d95): quay carried its own 2026-10-23 rebuild under
+  #      the same tags, missing the httpx its own code imports. ~298 MCP
+  #      pods crashlooped. Matching names and tags say nothing about
+  #      content.
+  #   3. -> quay (0f6584e): republished from the known-good Hub builds,
+  #      verified by RUNNING each image, October ones kept as
+  #      <tag>-20261023.
+  #   4. -> Hub, then back here: the repos were PRIVATE, so step 3 broke
+  #      a freshly ordered cluster with "unauthorized: access to the
+  #      requested resource is not authorized". Now made public and
+  #      confirmed anonymously: a pull token from quay.io/v2/auth plus a
+  #      manifest request returns 200 for all six, and the quay API
+  #      reports is_public.
+  #
+  # Two checks before ever changing this again, because each one was
+  # learned the expensive way:
+  #   content:    podman run <img> python3 -c 'import httpx'
+  #   visibility: anonymous token + manifest request must return 200
+  #               (a bare 401 proves nothing -- public registries 401
+  #                before the token exchange)
+  fantacoPrefix: "quay.io/openclawopenshift"
+  mcpPrefix: "quay.io/openclawopenshift"
+
+  # Optional registry credentials, for a private prefix above (or a
+  # mirror that needs auth). A .dockerconfigjson string -- inject it the
+  # way AgnosticV injects the MaaS key; never commit one.
+  # Empty means anonymous pulls, which is what Hub needs.
+  pullSecret: ""
+  pullSecretName: "fantaco-registry"
+  fantacoTag: "1.0.0"
+  mcpTag: "2.0.0"
+
+  # Pinned claw-operator. 554d988 ships OpenClaw 2026.6.35.
+  clawOperatorRegistry: "quay.io/codeready-toolchain"
+  clawOperatorTag: "554d988"
+
+# ============================================================
+# MaaS over MaaS
+# ============================================================
+maas:
+  # All three of these are normally supplied by litemaas.* above when
+  # ordered through RHDP. Set them only for a standalone install.
+  #
+  # The key: without it there is no model and no seat can infer.
+  upstreamApiKey: ""
+  # FQDN ONLY. No scheme, no path — the CRD rejects "https://host/v1".
+  # (litemaas.apiUrl is a full URL; the helper strips it for you.)
+  upstreamEndpoint: "maas-rhdp.apps.maas.redhatworkshops.io"
+  model: "qwen3-235b-a22b"
+  # Fleet-wide pool when seats share one key, per-seat once
+  # maas-mint-seat-keys.sh --apply has run. 2,000,000/1h was too low at 100
+  # seats (~20k per seat per hour); 50,000,000 is the working value.
+  tokenLimit: 50000000
+  tokenWindow: "1h"
+  tenantNamespace: "models-as-a-service"
+  infraNamespace: "redhat-ai-gateway-infra"
+  gatewayNamespace: "openshift-ingress"
+  gatewayName: "maas-default-gateway"
+  # Leave empty to let the chart derive maas.<deployer.domain>.
+  gatewayHost: ""
+  # TLS secret for the gateway listener, in gatewayNamespace.
+  #
+  # Leave empty and the chart uses the cluster's default ingress wildcard
+  # cert. On a self-managed OCP-on-AWS cluster that is usually the
+  # self-signed router cert, so external clients need -k unless you have
+  # replaced it. ROSA ships a real Let's Encrypt wildcard, which is why the
+  # scripts prefer it. Either works — the listener reaches
+  # ResolvedRefs=True with an Opaque secret, which looks wrong and is fine.
+  # VERIFIED on sv68v 2026-11-19. An empty value made the listener fall
+  # back to a service-ca secret name that nothing mints, and the Gateway
+  # sat at "invalid certificate reference" — which blocked every later
+  # sync wave, so the whole MaaS chain read Missing rather than broken.
+  #
+  # RHDP sandbox clusters run cert-manager and put a real wildcard for
+  # *.apps.<domain> in openshift-ingress. Find yours with:
+  #   oc get ingresscontroller default -n openshift-ingress-operator \
+  #     -o jsonpath='{.spec.defaultCertificate.name}'
+  #
+  # THIS DEFAULT IS WRONG ON ROSA, and it fails in the expensive direction.
+  # ROSA names the secret after the internal cluster id --
+  # <cluster-id>-primary-cert-bundle-secret -- so this value resolves to
+  # nothing and the Gateway sits at "invalid certificate reference". A
+  # Degraded resource holds its sync wave, so the ENTIRE MaaS chain below it
+  # reads Missing rather than broken, and the PostSync hook that annotates
+  # the Authorino Service never runs either -- which presents as the
+  # Authorino TLS deadlock rather than as a certificate name.
+  # Measured on rosa-4brhx 2026-12-11. Run the command above and pass the
+  # answer; there is nothing to auto-detect from, because Argo renders Helm
+  # client-side and `lookup` is empty there.
+  tlsSecretName: "cert-manager-ingress-cert"
+  # GatewayClass on controller openshift.io/gateway-controller/v1. On RHOAI
+  # clusters this is usually data-science-gateway-class rather than
+  # openshift-default. Gateway API must be enabled on the cluster.
+  gatewayClassName: "openshift-default"
+  # LoadBalancer (cloud, e.g. ROSA where it becomes an ELB with Route53 DNS)
+  # or ClusterIP (Service pinned + exposed via a Route, like everything else
+  # on the cluster). RHDP BareMetal/CNV orders have no cloud load balancer and
+  # no DNS zones, so LoadBalancer leaves the Gateway <pending> forever and the
+  # whole MaaS chain — model, key, seat credentials — never comes up.
+  # Set ClusterIP there. See components/maas/values.yaml for the full finding.
+  gatewayServiceType: "ClusterIP"
+  # A bare OCP cluster has none, and without one the Gateway is accepted
+  # but never programmed. Set false to reuse RHOAI's
+  # data-science-gateway-class instead.
+  createGatewayClass: true
+  # Context sizing, PER MODEL.
+  #
+  # These used to be three fixed numbers tuned for qwen3-235b, while
+  # the model itself comes from the order form. On w5xfc the form
+  # defaulted to llama-scout-17b and the seat was handed
+  # contextWindow 262144 for a model that does not have it -- a
+  # mismatch that surfaces as truncation or provider errors mid-run,
+  # not as anything that fails a health check.
+  #
+  # 1-deploy-claw.sh derives these from the model name; same table
+  # here, including its conservative else-branch for anything unlisted.
+  # Add a model rather than editing the default: an over-large
+  # contextWindow is the failure mode, not an under-large one.
+  modelLimits:
+    default:
+      contextWindow: 128000
+      contextTokens: 128000
+      maxTokens: 16384
+    qwen3-235b-a22b:
+      contextWindow: 262144
+      contextTokens: 200000
+      maxTokens: 16384
+    # amazon-ergo-a55b. Read off the gateway's own /v1/model/info, which is
+    # the only authoritative source for these:
+    #   max_input_tokens 1048576, max_output_tokens 131072,
+    #   provider bedrock_converse, supports_function_calling true,
+    #   supports_reasoning TRUE, supports_vision false
+    #
+    # DELIBERATELY NOT THE MODEL'S MAXIMUM. A 1M context is a performance
+    # decision, not free headroom -- every turn is two LLM calls and context
+    # size is the only lever the demo has over turn latency. These are the
+    # qwen numbers, proven at 100 seats and four times inside what this model
+    # will accept. Raise them on purpose, with a measurement, not because the
+    # model allows it.
+    #
+    # IT IS A REASONING MODEL, which is the thing that will surprise someone.
+    # Responses carry thinking_blocks (type redacted_thinking) and the
+    # thinking is billed to completion_tokens BEFORE any content: measured,
+    # max_tokens 20 returned finish_reason "length" and an EMPTY content
+    # string, while max_tokens 2048 returned "OK" for 37 completion tokens.
+    # Anything asking this model for a short answer needs a budget in the
+    # hundreds, not in single digits.
+    amazon-ergo-a55b:
+      contextWindow: 262144
+      contextTokens: 200000
+      maxTokens: 16384
+    qwen3-235b-bedrock:
+      contextWindow: 262144
+      contextTokens: 200000
+      maxTokens: 16384
+    qwen3-14b:
+      contextWindow: 40960
+      contextTokens: 32768
+      maxTokens: 4096
+
+# ============================================================
+# Storage
+# ============================================================
+storage:
+  # gp3-csi on ROSA. Changes every PVC in the stack.
+  className: ""   # empty = cluster default StorageClass; gp3-csi is ROSA-only
+
+# ============================================================
+# Components — each one is an ArgoCD Application
+# ============================================================
+components:
+
+  # UWM, the claw-user ClusterRole, per-seat RoleBindings. Wave -30.
+  clusterPrereqs:
+    enabled: true
+    # Raise the Argo application-controller's memory before the fleet of
+    # Applications exists. The GitOps default is 2Gi and ~103
+    # Applications OOMKill it -- which presents as wedged syncs with
+    # every Application green, not as a memory error. Cost an hour on
+    # s4p7f before anyone ran `oc get pods -n openshift-gitops`.
+    #
+    # Turn OFF when ordering through AgnosticV: set
+    # ocp4_workload_openshift_gitops_controller_resources there instead,
+    # together with ocp4_workload_openshift_gitops_controller_update:
+    # true, WITHOUT which the limits are accepted and ignored. A Field
+    # Sourced Content order exposes no such knob, so the chart does it.
+    tuneArgocd: true
+    argocdInstanceName: "openshift-gitops"
+    argocdControllerMemory: "8Gi"
+
+  # RHOAI operator + DataScienceCluster. Wave -20.
+  rhoai:
+    enabled: true
+    channel: "stable-3.x"
+    # RHOAI "Observe & monitor". Installs three operators and configures
+    # the DSCI metrics stack. Leave on: an unmet monitoring prerequisite
+    # puts the DSCI in Ready=False and hides UNRELATED dashboard pages,
+    # so half-configuring it is worse than not configuring it.
+    observability: true
+
+  # ODF Multi-Cloud Gateway standalone for Loki's object storage. Wave -20.
+  odfMcg:
+    enabled: false   # AgnosticV/RHDP already installs ODF; two installs brick openshift-storage
+    channel: "stable-4.22"
+    # There is no stsWorkaround flag and it is not an omission. The chart
+    # owns the NooBaa CR and its own BucketClass/StorageClass, so object
+    # storage is in-cluster on PVs and the Manual-mode-CCO failure cannot
+    # occur. Identical on self-managed OCP-on-AWS and on ROSA STS.
+    # See components/odf-mcg/README.md.
+
+  # claw-operator. Disabled by default: upstream ships a Makefile, not a
+  # bundle. See components/claw-operator/README.md before enabling.
+  clawOperator:
+    # ON. Nothing optional about it: the Claw CRD comes from here, and
+    # without it every seat fails with "resource mapping not found".
+    enabled: true
+    repoUrl: "https://github.com/codeready-toolchain/claw-operator.git"
+    # The default branch is master, not main -- Argo fails the whole
+    # Application with "unable to resolve 'main' to a commit SHA".
+    #
+    # Pinned to the SHA rather than a branch, and that is deliberate:
+    # 554d988 is the validated commit (it ships OpenClaw 2026.6.35), and
+    # `make dev-deploy` renders the CRDs FROM THE WORKING TREE, so a
+    # moving branch would silently change the CRDs under the operator.
+    revision: "554d988bc94c4f2e2689260c7e0b19fce746e669"
+    path: "config/default"
+
+  # Gateway, PostgreSQL, Connectivity Link, Kuadrant, and the
+  # ExternalProvider -> ExternalModel -> MaaSModelRef chain. Wave -10.
+  maas:
+    enabled: true
+
+  # LokiStack on an ObjectBucketClaim, standalone MLflow, RHOAI MLflow.
+  # Wave 0.
+  observability:
+    enabled: true
+    # The bucket-provisioner StorageClass for Loki's ObjectBucketClaim.
+    # Empty follows components.odfMcg: openclaw-mcg-pv when this chart owns
+    # the MCG, openshift-storage.noobaa.io when ODF came from AgnosticV.
+    # Set it only when neither is true.
+    obcStorageClass: ""
+    # Log COLLECTION: the Cluster Logging Operator, Vector and a
+    # ClusterLogForwarder. Separate from the LokiStack above, which is only
+    # the store -- with this off, Loki is Ready and permanently empty.
+    logging: true
+    # The console "Logs" tab. A UIPlugin, not part of Loki.
+    loggingUiPlugin: true
+    # What makes the MaaS usage dashboards non-empty: Kuadrant observability
+    # plus MaaS telemetry plus the scrape labels. A healthy monitoring stack
+    # proves nothing on its own.
+    maasUsageMetrics: true
+    # 1x.demo, AND THE SIZE ABOVE IT COSTS 13 CORES.
+    #
+    # Carried over from deploy-logs-loki.sh rather than chosen. Measured on
+    # cluster-gx496 (10 tenants, 5 nodes, 61.5 allocatable cores),
+    # 1x.extra-small runs 3 ingesters, 2 queriers, 2 distributors, 2
+    # query-frontends, 2 gateways, 2 index-gateways and a compactor: 13.1
+    # cores of requests, which made openshift-logging the single biggest
+    # consumer on the cluster -- larger than all ten sandboxes together.
+    #
+    # The cost is not "slower logs", it is SEATS THAT CANNOT SCHEDULE. Each
+    # sandbox reserves a whole core (request == limit), the cluster sat at
+    # 96% CPU requested, and four of ten never started:
+    #   0/5 nodes are available: 5 Insufficient cpu
+    # 1x.demo took openshift-logging from 15.6 cores to 2.6 and all ten
+    # came up.
+    #
+    # A FIXED cost, so it never amortises: 13 cores at 10 seats or at 100.
+    lokiStackSize: "1x.demo"
+    retentionDays: 3
+    # Standalone MLflow is the OTLP trace backend for the whole demo.
+    mlflowStandalone: true
+    # Pinned exactly as deploy-traces-mlflow.sh pins it.
+    mlflowChartRepo: "https://github.com/mlflow/mlflow.git"
+    mlflowChartRevision: "336e57fc3f17183911b28deb51a18eb1a5316346"
+    mlflowVersion: "3.12.0"
+    # RHOAI MLflow backs Gen AI studio's prompt registry only. It has NO
+    # OTLP ingest (/v1/traces 404s), so it does not replace the standalone.
+    mlflowRhoai: true
+
+  # The gen-ai-aa-mcp-servers ConfigMap. Platform-level: ONE list
+  # cluster-wide, so it registers a single seat as exemplar rather than
+  # N x 3 near-identical entries. Wave 20.
+  mcpCatalog:
+    enabled: true
+    exemplarSeat: 1
+    dashboardNamespace: "redhat-ods-applications"
+    # Flip mcpCatalog/mcpRegistry on in OdhDashboardConfig and restart
+    # the dashboard. Without this the catalog is correctly populated and
+    # the nav item stays hidden, which looks identical to it not working.
+    setDashboardFlags: true
+
+  # Builds the session-broker image with OpenShift Pipelines. The
+  # Pipeline is declared in git; the PipelineRun is created by a hook,
+  # because OpenShift GitOps excludes tekton.dev/PipelineRun by
+  # default and one committed to git is silently ignored. Wave 19.
+  brokerBuild:
+    enabled: true
+    namespace: "session-broker"
+    installOperator: true
+    # Generate session-broker-status so the broker Deployment can
+    # start. Without it the pods sit in CreateContainerConfigError:
+    # broker.yaml mounts BROKER_STATUS_KEY with Optional: false.
+    createStatusKey: true
+
+  # Fill the broker's pool with this cluster's seats. Wave 21, after
+  # everything -- the routes have to exist before they can be registered.
+  #
+  # This closes the last imperative step: update-broker-ocp.sh. Without it
+  # the broker is deployed, healthy, and hands out nothing, which looks
+  # exactly like a broken demo five minutes before it starts.
+  brokerRefresh:
+    enabled: true
+    # 60 x 10s to wait for every seat to publish its token. This hook is the
+    # ONLY run per sync, so a seat still tokenless when it fires stays out of
+    # the pool -- unlike the tenant model, where the next order repairs it.
+    waitPolls: 60
+
+  # Session broker. Wave 20, AFTER brokerBuild -- the image does not
+  # exist until that Pipeline has run. See components/broker/README.md.
+  broker:
+    enabled: true
+
+  # Real OpenShift identities for every seat, via an htpasswd IdP
+  # APPENDED to the existing providers. Off by default: it edits
+  # oauth/cluster, which is cluster-wide and shared with the keycloak
+  # provider RHDP installs. Wave 16.
+  #
+  # Turn it on when you need more seats than the catalog item's user
+  # cap (50), or when you want MaaS usage attributed per seat rather
+  # than collapsed into one cluster-admin row.
+  seatIdentities:
+    # ON. Attendees log in as agentic-user<N> via htpasswd, which is
+    # what seats.userPrefix binds claw-user and namespace admin to.
+    #
+    # This does NOT replace the Keycloak user<N> identities the order
+    # form creates -- the hook APPENDS to oauth/cluster's
+    # identityProviders, because replacing that list would delete
+    # RHDP's provider and lock everyone out of the console. Expect two
+    # buttons on the login page; the htpasswd one owns the seats.
+    #
+    # The reason to run our own identities rather than reuse RHDP's:
+    # minting a MaaS key AS the seat requires that seat's password, and
+    # RHDP does not inject Keycloak user passwords into the chart. With
+    # htpasswd the chart knows the password, so components.seatKeys
+    # asSeat works and MaaS usage is attributable per seat instead of
+    # collapsing into one cluster-admin row.
+    enabled: true
+    # One shared password for every seat. Empty derives one from the
+    # GUID. See components/seat-identities/values.yaml before using.
+    sharedPassword: ""
+
+  # Forward OpenClaw traces into RHOAI MLflow via one shared
+  # OpenTelemetry Collector.
+  #
+  # The gateway cannot talk to RHOAI MLflow directly -- it runs with
+  # automountServiceAccountToken off, so it has no token and no
+  # service-ca.crt, and MLflow needs both. The collector holds the
+  # credential; seats post plain OTLP to it.
+  tracing:
+    enabled: true
+    namespace: "openclaw-tracing"
+    # The OTel operator names the Service <collectorName>-collector, and
+    # that derived name is what every seat's endpoint is built from --
+    # see the openclaw.traceEndpoint helper. Renaming this moves the
+    # Service and the seats together.
+    collectorName: "openclaw-mlflow"
+    experimentName: "openclaw-traces"
+    # Looked up and patched in by the hook. Pin it only to skip that.
+    experimentId: ""
+
+  # Mint a MaaS key per seat and write it into maas-api-key.
+  #
+  # This is what made the demo non-functional out of the box: without a
+  # key the Claw sits at CredentialsResolved=False. The Job is
+  # create-if-absent, so it never overwrites a live key, and it waits
+  # for the chain before minting. Wave 17, after the seats exist.
+  seatKeys:
+    enabled: true
+    # Mint AS each seat so MaaS usage is attributable per seat rather
+    # than collapsing into one cluster-admin row. Needs seatIdentities.
+    asSeat: true
+
+  # In-pod seat setup: the heartbeat template, and later the seeded
+  # skills. Both are things that live inside the gateway pod rather
+  # than in the cluster API, so both are hooks that exec into it.
+  # Wave 18, after the seats and their keys.
+  seatRuntime:
+    enabled: true
+    # Write workspace/HEARTBEAT.md. The rule is INVERTED: a missing
+    # file ARMS the heartbeat (~40k tokens per poll per seat); a
+    # present, comments-only file disables it.
+    muzzleHeartbeat: true
+    # Seed the enterprise skills. The content is fetched from the repo
+    # archive at the revision Argo is syncing, because it lives at the
+    # repo root rather than in this chart.
+    #
+    # ON, but it has NOT yet run against a cluster. Everything it
+    # reuses is proven -- exec/cp from the heartbeat hook, counting and
+    # retry from seat-keys -- but the archive fetch and the
+    # verify-in-main/ check are new code.
+    #
+    # If it fails it marks ONLY field-content-seat-runtime Degraded;
+    # seats, keys and the platform are unaffected. Set false to back
+    # out, and fall back to ../6-inject-enterprise-skills.sh.
+    #
+    # First run to watch:
+    #   oc logs -n agentic-user1 -l job-name=seat-skills
+    # Expect: injected=N skipped=0 failed=0
+    injectSkills: true
+    skillNames:
+      - quote-builder
+    # Where the content sits INSIDE the repo. Not both at the root:
+    # claw_skills/ is, workspace-templates/ is under
+    # clawoperator-openclaw/. Getting this wrong fails as
+    # "missing from the archive" with a perfectly correct URL.
+    templatesPath: "clawoperator-openclaw/workspace-templates"
+    skillsPath: "claw_skills"
+
+  # ============================================================
+  # OpenShell agent sandboxing (optional add-on)
+  # ============================================================
+  #
+  # ONE gateway for the whole cluster, with a WORKSPACE PER TENANT -- not a
+  # gateway per user. That is not a preference, it is what the product allows:
+  # the OpenShell Console is one-dashboard-to-one-gateway by design (its ADR
+  # 0001; backend/cmd/server/main.go takes a single -gateway-url and there is
+  # no gateway picker anywhere in the UI). "Every user's gateway on one
+  # dashboard" cannot be expressed. The workspace IS OpenShell's tenancy
+  # primitive, and four list RPCs take an all-workspaces scope for platform
+  # admins, which is what makes one central page possible.
+  #
+  # The cost, stated plainly: server.sandboxNamespace is ONE gateway-level
+  # value, so every tenant's sandbox pods land in the openshell namespace, not
+  # in the tenant's own. Tenant ResourceQuotas and tenant NetworkPolicies do
+  # NOT apply to them. What separates tenants is workspace membership plus the
+  # policy the supervisor enforces inside each sandbox.
+  openshell:
+    enabled: true
+    # The gateway chart comes from GIT BY TAG, not from an OCI registry.
+    # This repo registers no OCI Helm repository and already renders upstream
+    # charts from git this way (claw-operator, mlflow).
+    gatewayRepoUrl: "https://github.com/NVIDIA/OpenShell.git"
+    # PINNED, and the CLI version in components/openshell/values.yaml must
+    # track it: a 0.0.x CLI against a 0.1.x gateway fails with "missing
+    # authorization header". fedaura verified 0.1.3; this is 0.1.9, which the
+    # Console's own CI pins against (deploy/ci/gateway-pins.json). If 0.1.9
+    # misbehaves, the known-good fallback pair is gateway 0.1.3 + console
+    # 0.1.3.
+    gatewayRevision: "v0.1.9"
+    gatewayPath: "deploy/helm/openshell"
+    # WHERE EVERY TENANT'S SANDBOX PODS RUN. One of "shared", "operator" or
+    # "managed", passed to the gateway chart as
+    # server.drivers.kubernetes.workspaceMode.
+    #
+    # "shared" is upstream's default and what this demo ran first: one
+    # namespace, `namespace` below, for every tenant. It works, and it costs
+    # the thing ADR A10 recorded -- a seat's ResourceQuota and NetworkPolicies
+    # stop applying to its own claw, because the claw is not in the seat's
+    # namespace.
+    #
+    # "operator" is the fix, and it is the one this repo wants: the driver maps
+    # each workspace onto an EXISTING namespace carrying
+    # operatorNamespaceLabel. `openshellTenant.workspace` is already named
+    # after the tenant namespace, so a seat's claw lands beside its own
+    # FantaCo and MCP pods, inside its own quota.
+    #
+    # CHANGING THIS IS NOT A LIVE-SAFE EDIT. Upstream does not migrate
+    # sandboxes across modes: every existing sandbox has to be deleted first
+    # and re-provisioned afterwards, so the claws go down for the duration.
+    # The gateway also rolls, because its TOML changes.
+    #
+    # ONE CONSTRAINT COMES WITH IT: in operator mode the workspace name has to
+    # equal the namespace, and `openshellTenant.workspace` hashes any namespace
+    # longer than 19 characters. RHDP's `user-xxxxx-claws` is 16, so the
+    # standard naming fits -- a longer tenant namespace would silently stop
+    # resolving and that helper must change first.
+    workspaceMode: "shared"
+    # Consumed only when workspaceMode is "operator". Deliberately the label
+    # the tenant namespaces ALREADY carry, so nothing has to add a label to a
+    # namespace this chart does not own -- two owners for one object is how a
+    # quota ends up flapping between two values every sync.
+    operatorNamespaceLabel: "demo.redhat.com/application=openclaw-on-openshift"
+    # agent-sandbox-operator. preview-0.9 is the only channel it publishes.
+    channel: "preview-0.9"
+    # One pod carrying the pinned CLI, so a human (or verify-openshell.sh) can
+    # drive the gateway with `oc exec`. This demo has no workbench, which is
+    # where the reference script ran the CLI.
+    toolsPod: true
+    # The gateway's credential-storage key-encryption key, minted ONCE by a
+    # create-if-absent hook instead of by the upstream chart.
+    #
+    # The chart's own template regenerates it on every Argo sync -- it keeps a
+    # value stable with `lookup`, which returns nothing when Helm renders
+    # client-side, so `randBytes 32` wins every time. Nothing fails at sync:
+    # the gateway rolls and reports Healthy, and then every `sandbox start`
+    # returns "default credential storage object was encrypted with a different
+    # key-encryption key" because the store on the PVC was written under the
+    # previous key. Measured on cluster-dm7hf 2026-12-03.
+    #
+    # FORWARDED TO TWO PLACES from here: credentialStorage.secretName on
+    # components/openshell (which mints it) and
+    # server.credentialStorage.existingSecret on the gateway chart (which
+    # mounts it). Do not rename it in one of them -- see ADR A9.
+    #
+    # TREAT AS UN-ROTATABLE. Changing this value orphans the credential store;
+    # recovery means deleting the store from the gateway PVC and recreating
+    # every sandbox.
+    #
+    # EMPTY MEANS "let the chart generate it", which is the regenerating
+    # behaviour above and is correct only outside Argo. It is one knob rather
+    # than a knob plus an enable flag because the two could disagree, and a
+    # gateway pointed at a Secret no hook minted sits in ContainerCreating.
+    credentialKekSecret: "openshell-credential-kek"
+
+  # The central dashboard: every tenant's workspace, every sandbox, and the
+  # policy each one is running, on one page.
+  #
+  # NOT the upstream chart, and that is forced rather than chosen. Upstream's
+  # deployment template hardcodes AUTH_DISABLED "false" and its _helpers.tpl
+  # fails the render without an OIDC issuer and a console-oidc Secret, so the
+  # chart cannot be installed without standing up a second IdP. We run the
+  # published image with AUTH_DISABLED=true bound to loopback, behind an
+  # OpenShift oauth-proxy sidecar, so sign-in is the viewer's own OpenShift
+  # account and no new IdP exists.
+  #
+  # What that trades away is per-user identity INSIDE the dashboard: everyone
+  # who gets past oauth-proxy is a platform admin there, so the per-workspace
+  # separation the page shows is data, not enforcement. Acceptable for a demo
+  # whose viewers are already cluster admins; not acceptable for a shared
+  # environment. See ADR.
+  openshellConsole:
+    enabled: true
+    # A 0.1.x console serves any 0.1.x gateway (its ADR 0005).
+    image: "quay.io/ai-openshell/console:0.1.5"
+
+  # The seat ApplicationSets. Wave 10.
+  seats:
+    enabled: true
+    # FantaCo REST backends + their PostgreSQL.
+    fantacoApp: true
+    # MCP servers in front of them.
+    fantacoMcp: true
+
+# ============================================================
+# RHDP field-content integration
+# ============================================================
+userInfo:
+  enabled: true
+  title: "OpenClaw on OpenShift"
+  instructions: >-
+    Your agent seat is in the agentic-user<N> namespace. The Control UI
+    route is printed in the userinfo ConfigMap.

@@ -1,0 +1,156 @@
+observability:
+  lokiStackSize: "1x.extra-small"
+  retentionDays: 3
+  mlflowStandalone: true
+  mlflowRhoai: true
+
+  # What makes the MaaS usage dashboards non-empty. See
+  # templates/maas-usage-metrics-job.yaml for why two switches AND a label
+  # are all required, and why a healthy monitoring stack proves nothing.
+  maasUsageMetrics:
+    enabled: true
+    kuadrantNamespace: "kuadrant-system"
+    maasNamespace: "models-as-a-service"
+    tenantConfig: "default-tenant"
+    # kind:name:namespace. Kuadrant creates these once observability is on;
+    # the RHOAI collector only scrapes the ones carrying
+    # monitoring.opendatahub.io/scrape=true. Absent entries are skipped, so
+    # listing one a given cluster does not have is harmless.
+    monitors:
+      # kuadrant-limitador-monitor is DELIBERATELY NOT HERE. Kuadrant owns
+      # and recreates it, so a label applied by this hook does not survive --
+      # measured on rosa-4brhx, relabelled by hand at 22:0x and back without
+      # the label at 23:13. templates/limitador-podmonitor.yaml ships our own
+      # instead, which Argo owns and selfHeal restores.
+      - "servicemonitor:kuadrant-authorino-monitor:kuadrant-system"
+      - "podmonitor:istio-pod-monitor:openshift-ingress"
+      - "servicemonitor:limitador-operator-monitor:openshift-operators"
+      - "servicemonitor:authorino-operator-monitor:openshift-operators"
+      - "servicemonitor:limitador-metrics:redhat-ods-monitoring"
+
+  loki:
+    enabled: true
+    namespace: "openshift-logging"
+    # stable-6.2 does NOT exist; the Subscription dies with
+    # ResolutionFailed and, because Argo retries the whole operation,
+    # every later resource in this chart stays Missing. On OCP 4.22 the
+    # package offers stable-6.5/6.6/6.7, default 6.7. Verify before
+    # changing OCP version:
+    #   oc get packagemanifest loki-operator -n openshift-marketplace \
+    #     -o jsonpath='{.status.defaultChannel}'
+    channel: "stable-6.7"
+    obcName: "loki-bucket"
+    # Creates the console "Logs" tab (UIPlugin type: Logging). Without it
+    # the LokiStack is Ready and queryable but no tab appears.
+    uiPlugin: true
+    stackName: "logging-loki"
+    logsLimit: 50
+    # Must name a bucket provisioner that EXISTS on the cluster.
+    # openshift-storage.noobaa.io is what an AgnosticV/RHDP ODF install
+    # provides, and is the right default because components.odfMcg is now
+    # off by default. Use "openclaw-mcg-pv" only when odfMcg.enabled=true,
+    # since that is what creates it. Get this wrong and the OBC sits with
+    # phase None forever, the observability sync parks waiting on it, and
+    # the LokiStack is never created — which presents as "Loki is missing"
+    # rather than "the bucket class does not exist". (cluster-sdglg, 2026-11-28)
+    obcStorageClass: "openshift-storage.noobaa.io"
+    # Block storage for Loki's own PVCs. Overridden by storage.className
+    # when that is set; must resolve to something non-empty, because the
+    # LokiStack CRD requires spec.storageClassName and rejects the object
+    # without it (unlike a PVC, which may omit it and take the cluster
+    # default).
+    #
+    # Defaulted to the RHDP/CNV class rather than left empty, so the common
+    # case needs no parameter. Confirmed as the default StorageClass on
+    # cluster-sdglg and cluster-d6vfx. ON ROSA THIS IS WRONG — set
+    # storage.className to gp3-csi there, which also feeds every other PVC.
+    #
+    # This is the one provider-specific default left in the chart, and it is
+    # deliberate: Argo renders client-side so Helm `lookup` cannot discover
+    # the cluster default, and a wrong-but-overridable value beats a hard
+    # failure on the platform these charts actually target.
+    storageClassName: "ocs-external-storagecluster-ceph-rbd"
+
+  # ── Collection. The half that was never here. ──────────────────────────
+  #
+  # loki above is the STORE. This is Vector, which reads pod logs and pushes
+  # them into it, and it needs a SECOND operator (Red Hat OpenShift Logging)
+  # plus a ClusterLogForwarder. Without it the LokiStack is Ready, the bucket
+  # is Bound, and `oc get clusterlogforwarder` says "the server doesn't have
+  # a resource type" -- because the CRD comes with that operator.
+  logging:
+    enabled: true
+    # A PREFERENCE, NOT A PIN. The redhat-operators catalog shipped with a
+    # given OCP release carries only a window of these, and hard-pinning is
+    # how the scripts' first 4.22 install died: OLM sat on "no operators
+    # found in channel stable-6.2" and everything downstream failed 300s
+    # later on a CRD that was never installed. Check with
+    #   oc get packagemanifest cluster-logging -n openshift-marketplace \
+    #     -o jsonpath='{.status.defaultChannel}'
+    channel: "stable-6.7"
+    # Vector's identity. Named for what deploy-logs-loki.sh has always
+    # called it, so a cluster built either way looks the same.
+    serviceAccount: "cluster-logging"
+    # READ the logs off the node.
+    collectRoles:
+      - collect-application-logs
+      - collect-infrastructure-logs
+    # WRITE them through the LokiStack gateway, which authorises every push
+    # with a SubjectAccessReview against these exact roles. Omit them and
+    # the collector runs healthy while every line is rejected -- the single
+    # easiest half of this to miss.
+    writeRoles:
+      - logging-collector-logs-writer
+      - cluster-logging-write-application-logs
+      - cluster-logging-write-audit-logs
+      - cluster-logging-write-infrastructure-logs
+    # Audit deliberately absent: it needs its own input and a much bigger
+    # LokiStack, and nothing in this demo reads it.
+    inputs:
+      - application
+      - infrastructure
+    # Who may READ logs in the console. A cluster-admin already passes the
+    # gateway's SubjectAccessReview and needs nothing here; this is for
+    # everyone else. Empty is a safe default.
+    viewGroups: []
+    # 60 x 10s. The Logging CSV can take minutes to register its CRD.
+    waitPolls: 60
+    image: "image-registry.openshift-image-registry.svc:5000/openshift/cli:latest"
+
+  mlflow:
+    # The standalone server: the OTLP trace backend for the whole demo.
+    # Deployed from the upstream chart by a sibling Argo Application (see
+    # the root chart) — only the PostgreSQL it needs lives here, because
+    # the upstream chart does not ship one.
+    namespace: "mlflow"
+    pgImage: "image-registry.openshift-image-registry.svc:5000/openshift/postgresql:15-el9"
+    pgUser: "mlflow"
+    pgDatabase: "mlflow"
+    pgStorage: "5Gi"
+    # Deterministic, see the note in components/maas/templates/database.yaml
+    # for why this is not randAlphaNum.
+    pgPassword: ""
+
+  rhoaiMlflow:
+    # Backs Gen AI studio's "Save prompt" ONLY. It has no OTLP ingest at
+    # all — /v1/traces and /otlp/v1/traces both 404 even authenticated —
+    # so it does NOT replace the standalone server above. The two coexist
+    # deliberately; do not "consolidate" them.
+    dashboardNamespace: "redhat-ods-applications"
+    dbStorage: "10Gi"
+    artifactStorage: "20Gi"
+    dbPassword: ""
+
+storage:
+  # Empty = use the cluster's DEFAULT StorageClass; templates omit
+  # storageClassName entirely when this is empty.
+  #
+  # This is the FALLBACK, and it is the one that actually decides. The
+  # cluster chart passes storage.className down, but when that value is
+  # empty it arrives as `storage: {}` and Helm falls back to here. Setting
+  # only the cluster-level default to "" therefore changed nothing: a fresh
+  # cluster-xwgk5 still created 3 PVCs on gp3-csi and they all sat Pending.
+  className: ""
+
+deployer:
+  guid: ""

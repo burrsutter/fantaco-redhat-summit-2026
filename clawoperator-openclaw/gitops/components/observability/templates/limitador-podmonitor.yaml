@@ -1,0 +1,57 @@
+{{- if .Values.observability.maasUsageMetrics.enabled }}
+{{/*
+OUR OWN PodMonitor for Limitador, instead of labelling Kuadrant's.
+
+EVERY NUMBER ON THE USAGE DASHBOARD COMES FROM THIS ONE TARGET.
+authorized_hits_total and authorized_calls_total are served by Limitador and
+by nothing else, so if this is not scraped the dashboard reads 0 tokens, 0
+requests, 0 active users while inference is demonstrably working -- which
+looks exactly like "nobody used the demo".
+
+WHY NOT JUST LABEL KUADRANT'S, WHICH IS WHAT THE HOOK USED TO DO. Because the
+label does not stay. Kuadrant owns kuadrant-limitador-monitor and recreates it:
+measured on rosa-4brhx, the object was labelled by hand at 22:0x and was back
+with creationTimestamp 23:13:09 carrying only its own two labels. A one-shot
+PostSync hook cannot hold a label on an object another operator keeps
+replacing, however carefully it verifies the write at the time.
+
+spec.observability on the Kuadrant CR has exactly one field, `enable`, so
+there is no supported way to ask Kuadrant to add the label itself. And the
+selector cannot move the other way either -- the RHOAI collector's target
+allocator selects on monitoring.opendatahub.io/scrape across all namespaces,
+and that selector belongs to RHOAI.
+
+So this chart ships its own monitor, under its own name, carrying the label
+from birth. Argo owns it and selfHeal puts it back; Kuadrant has no opinion
+about it. The spec is a copy of Kuadrant's own (read from the live object), so
+the two scrape the same port by the same path -- duplicate series are harmless
+and Kuadrant's remains unscraped anyway.
+*/}}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: openclaw-limitador-usage
+  namespace: {{ .Values.observability.maasUsageMetrics.kuadrantNamespace }}
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+    # NOT OPTIONAL. RHOAI's collector selects monitors by this label across
+    # all namespaces; without it the object is valid, accepted, and never read.
+    monitoring.opendatahub.io/scrape: "true"
+  annotations:
+    # After the hook has enabled Kuadrant observability, so Limitador is
+    # actually serving /metrics by the time anything scrapes it.
+    argocd.argoproj.io/sync-wave: "10"
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Values.observability.maasUsageMetrics.kuadrantNamespace }}
+  selector:
+    matchLabels:
+      app: limitador
+      limitador-resource: limitador
+  podMetricsEndpoints:
+    - port: http
+      path: /metrics
+      scheme: http
+{{- end }}

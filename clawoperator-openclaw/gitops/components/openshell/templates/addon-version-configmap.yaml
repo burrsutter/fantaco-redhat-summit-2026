@@ -1,0 +1,42 @@
+{{/*
+What this add-on currently has deployed, as a MANAGED resource.
+
+IT IS NOT DOCUMENTATION, IT IS THE CHANGE DETECTOR. Argo does not count hook
+resources as managed resources, so a change confined to a hook leaves the
+Application trivially Synced and the hook NEVER FIRES. This repo has already
+paid for that twice: once in components/openshell-tenant (the setgid fix sat in
+a PostSync hook and Argo reported Synced/Healthy/Succeeded at the right commit
+while the sandboxes stayed broken), and once here -- the credential-KEK hook in
+credential-kek-job.yaml landed with values nothing managed reads, so the
+Application went Synced at the new commit with `op.revision` still pointing at
+the previous one and the Secret was never minted. Measured on cluster-dm7hf
+2026-12-03.
+
+So this ConfigMap carries the chart version and the names of the two
+un-rotatable Secrets. Any change to either moves a managed resource, the
+Application goes genuinely OutOfSync, and the hooks run. It is also the thing
+to `oc get` when you want to know which version of the add-on a cluster is
+actually running, which is why it holds names rather than a bare hash.
+
+It deliberately holds NO secret VALUES -- only the names of the Secrets that
+hold them.
+*/}}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openshell-addon-version
+  namespace: {{ .Values.openshell.namespace }}
+  labels:
+    {{- include "openshell.labels" . | nindent 4 }}
+  annotations:
+    # Wave 0, beside the NetworkPolicy and the SCC binding: after the namespace
+    # (-1) and before the key hooks (1). It carries no hook annotation ON
+    # PURPOSE -- a hook resource is exactly what Argo does not diff, which is
+    # the problem this ConfigMap exists to solve.
+    argocd.argoproj.io/sync-wave: "0"
+data:
+  chartVersion: {{ .Chart.Version | quote }}
+  gatewayCliVersion: {{ .Values.openshell.cliVersion | quote }}
+  jwtSecretName: {{ .Values.jwt.secretName | quote }}
+  credentialKekSecretName: {{ .Values.credentialStorage.secretName | default "<chart-generated, regenerates every sync>" | quote }}

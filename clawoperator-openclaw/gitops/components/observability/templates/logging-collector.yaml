@@ -1,0 +1,130 @@
+{{- if and .Values.observability.loki.enabled .Values.observability.logging.enabled }}
+{{- $ns := .Values.observability.loki.namespace | default "openshift-logging" }}
+{{- $sa := .Values.observability.logging.serviceAccount }}
+{{/*
+================================================================
+THE COLLECTOR HALF OF LOGGING, which no GitOps tree has ever had.
+================================================================
+
+loki.yaml deploys the STORE: the Loki Operator, a LokiStack, its bucket.
+Nothing writes to it. The thing that reads pod logs and pushes them in is
+Vector, owned by a SECOND operator -- Red Hat OpenShift Logging -- and driven
+by a ClusterLogForwarder, and neither was ever here.
+
+The symptom is the worst kind: `oc get lokistack` is Ready, the bucket is
+Bound, every pod in openshift-logging is Running, and `oc get
+clusterlogforwarder` answers "the server doesn't have a resource type" --
+because without that operator the CRD does not exist at all. Measured on
+rosa-4brhx 2026-12-11, where the store had been healthy and empty for two
+hours. `deploy-logs-loki.sh` has always done both halves.
+
+NO OperatorGroup HERE, AND THAT IS DELIBERATE. loki.yaml already creates
+openshift-logging-operatorgroup with targetNamespaces [openshift-logging],
+which is exactly what this Subscription needs. A second OperatorGroup in one
+namespace makes OLM refuse to install ANYTHING there -- every CSV in the
+namespace goes to "csv created in namespace with multiple operatorgroups,
+can't pick one automatically" -- so adding one here would break Loki as well
+as this.
+*/}}
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: cluster-logging
+  namespace: {{ $ns }}
+  annotations:
+    # After loki.yaml's OperatorGroup (wave 1) exists.
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  channel: {{ .Values.observability.logging.channel | quote }}
+  installPlanApproval: Automatic
+  name: cluster-logging
+  source: redhat-operators
+  sourceNamespace: openshift-marketplace
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+{{/*
+TWO SETS OF BINDINGS, AND BOTH ARE REQUIRED FOR DIFFERENT REASONS. This is
+the part that is easy to half-do, because half of it fails silently.
+
+  collect-*            let Vector READ logs off the node
+  *-write-* / writer   let Vector PUSH them through the LokiStack gateway,
+                       which authorises every request with a
+                       SubjectAccessReview against these exact roles
+
+With only the first set the collector DaemonSet runs, reports healthy, and
+every line is rejected at the gateway. Nothing in `oc get clusterlogforwarder`
+says so.
+
+THE ROLES DO NOT EXIST YET AT SYNC TIME -- they ship with the CSV subscribed
+above. That is fine and is why these are plain resources rather than a hook:
+RBAC permits a binding whose roleRef names a ClusterRole that does not exist,
+and it starts working the moment the role appears. The script guards with
+`if oc get clusterrole`; declaratively there is nothing to guard.
+*/}}
+{{- range .Values.observability.logging.collectRoles }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ printf "cluster-logging-%s" . }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ $ns }}
+{{- end }}
+{{- range .Values.observability.logging.writeRoles }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ printf "sa-%s" . }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ $ns }}
+{{- end }}
+{{- range $g := .Values.observability.logging.viewGroups }}
+{{- range $r := list "cluster-logging-application-view" "cluster-logging-infrastructure-view" }}
+---
+{{/*
+WHO MAY READ THE LOGS IN THE CONSOLE. The gateway authorises reads with the
+same SubjectAccessReview mechanism, so a cluster-admin already passes and
+needs nothing here -- this exists for everyone else. The script bound
+`oc whoami`, which has no meaning under Argo; groups do.
+*/}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ printf "logging-view-%s-%s" (replace ":" "-" $g) $r | trunc 63 | trimSuffix "-" }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $r }}
+subjects:
+  - kind: Group
+    apiGroup: rbac.authorization.k8s.io
+    name: {{ $g }}
+{{- end }}
+{{- end }}
+{{- end }}

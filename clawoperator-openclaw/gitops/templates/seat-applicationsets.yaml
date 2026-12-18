@@ -1,0 +1,358 @@
+{{- if .Values.components.seats.enabled }}
+{{/*
+Seats.
+
+One ApplicationSet per concern rather than one per seat: the FantaCo charts
+already exist under helm/ and are reused unchanged, so a seat is three
+Applications over two pre-existing charts plus this repo's seat chart.
+
+The seat list is generated from a single number. `seats.count: 100` is the
+whole of what `./script.sh 1 100` used to mean.
+*/}}
+{{- $seatList := list }}
+{{- range $i := until (int (include "openclaw.seatCount" .)) }}
+{{- $n := add $i 1 }}
+{{- $seatList = append $seatList (dict "seat" (toString $n) "namespace" (printf "%s%d" $.Values.seats.namespacePrefix $n)) }}
+{{- end }}
+---
+# ── The seat itself: Claw CR, quota, network policies, ServiceMonitor ──
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: {{ .Release.Name }}-seats
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "10"
+spec:
+  goTemplate: false
+  generators:
+    - list:
+        elements:
+{{- range $e := $seatList }}
+          - seat: {{ $e.seat | quote }}
+            namespace: {{ $e.namespace | quote }}
+{{- end }}
+  template:
+    metadata:
+      name: "seat-{{`{{seat}}`}}"
+      namespace: {{ .Values.argocd.namespace }}
+      labels:
+        {{- include "openclaw.labels" . | nindent 8 }}
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: {{ .Values.argocd.project }}
+      source:
+        repoURL: {{ include "openclaw.repoURL" . }}
+        targetRevision: {{ include "openclaw.revision" . }}
+        path: {{ include "openclaw.basePath" . }}/components/seat
+        helm:
+          valuesObject:
+            seat:
+              index: "{{`{{seat}}`}}"
+              namespace: "{{`{{namespace}}`}}"
+              username: "{{ .Values.seats.userPrefix }}{{`{{seat}}`}}"
+              userCode: "user{{`{{seat}}`}}"
+              labelAsAiProject: {{ .Values.seats.labelAsAiProject }}
+              mlflowWorkspace: {{ .Values.seats.mlflowWorkspace }}
+              sandboxed: {{ and .Values.components.openshell.enabled .Values.seats.sandboxed }}
+            cluster:
+              appsDomain: {{ .Values.deployer.domain | quote }}
+            deployer:
+              guid: {{ include "openclaw.guid" . | quote }}
+            audience:
+              enabled: {{ .Values.seats.audienceRoute }}
+              code: {{ .Values.seats.audienceCode | quote }}
+            images:
+              openclaw: {{ .Values.images.openclaw | quote }}
+              pullSecret: {{ .Values.images.pullSecret | quote }}
+              pullSecretName: {{ .Values.images.pullSecretName | quote }}
+            maas:
+              model: {{ include "openclaw.maasModel" . | quote }}
+              apiBase: {{ include "openclaw.maasApiBase" . | quote }}
+              {{- include "openclaw.modelLimits" . | nindent 14 }}
+              # Per-seat key secret. The VALUE is not here and cannot be:
+              # sk-oai-... keys only exist once the MaaS chain is Ready, so
+              # maas-mint-seat-keys.sh --apply writes them. This chart
+              # creates the secret only if absent, and never overwrites it.
+              keySecretName: "maas-api-key"
+            # Traces go to the shared collector, which is the only
+            # thing that can authenticate to RHOAI MLflow. Disabling
+            # components.tracing must also disable it here, or every
+            # seat exports into a service that is not there -- the
+            # gateway logs an export error per batch and nothing else
+            # says why MLflow is empty.
+            tracing:
+              enabled: {{ and .Values.components.tracing.enabled .Values.seats.tracing.enabled }}
+              endpoint: {{ include "openclaw.traceEndpoint" . | quote }}
+              headers: ""
+              sampleRate: {{ .Values.seats.tracing.sampleRate }}
+              captureContent: {{ .Values.seats.tracing.captureContent }}
+              captureSystemPrompt: {{ .Values.seats.tracing.captureSystemPrompt }}
+            quota:
+              requestsCpu: {{ .Values.seats.quota.requestsCpu | quote }}
+              requestsMemory: {{ .Values.seats.quota.requestsMemory | quote }}
+              limitsCpu: {{ .Values.seats.quota.limitsCpu | quote }}
+              limitsMemory: {{ .Values.seats.quota.limitsMemory | quote }}
+              pods: {{ .Values.seats.quota.pods | quote }}
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: "{{`{{namespace}}`}}"
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true
+
+{{- if .Values.components.seats.fantacoApp }}
+---
+# ── FantaCo REST backends + their PostgreSQL, from the existing chart ──
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: {{ .Release.Name }}-seats-fantaco-app
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "11"
+spec:
+  goTemplate: false
+  generators:
+    - list:
+        elements:
+{{- range $e := $seatList }}
+          - seat: {{ $e.seat | quote }}
+            namespace: {{ $e.namespace | quote }}
+{{- end }}
+  template:
+    metadata:
+      name: "seat-{{`{{seat}}`}}-fantaco-app"
+      namespace: {{ .Values.argocd.namespace }}
+      labels:
+        {{- include "openclaw.labels" . | nindent 8 }}
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: {{ .Values.argocd.project }}
+      source:
+        repoURL: {{ include "openclaw.repoURL" . }}
+        targetRevision: {{ include "openclaw.revision" . }}
+        path: {{ .Values.gitops.fantacoChartPath }}/fantaco-app
+        helm:
+          valuesObject:
+            # Only the three the demo uses. finance, hrRecruiting,
+            # hrPolicySearch and salesPolicySearch belong to a different
+            # demo on the same chart — leave them off rather than
+            # deploying 4 more pods per seat.
+            finance: {enabled: false}
+            hrRecruiting: {enabled: false}
+            hrPolicySearch: {enabled: false}
+            salesPolicySearch: {enabled: false}
+            customer:
+              enabled: true
+              image:
+                repository: {{ printf "%s/fantaco-customer-main" .Values.images.fantacoPrefix | quote }}
+                tag: {{ .Values.images.fantacoTag | quote }}
+            product:
+              enabled: true
+              image:
+                repository: {{ printf "%s/fantaco-product-main" .Values.images.fantacoPrefix | quote }}
+                tag: {{ .Values.images.fantacoTag | quote }}
+            salesorder:
+              enabled: true
+              image:
+                repository: {{ printf "%s/fantaco-sales-order-main" .Values.images.fantacoPrefix | quote }}
+                tag: {{ .Values.images.fantacoTag | quote }}
+            postgresql:
+              customer: {enabled: true}
+              product: {enabled: true}
+              salesorder: {enabled: true}
+              finance: {enabled: false}
+              hrRecruiting: {enabled: false}
+              hrPolicySearch: {enabled: false}
+              salesPolicySearch: {enabled: false}
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: "{{`{{namespace}}`}}"
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true
+{{- end }}
+
+{{- if .Values.components.seats.fantacoMcp }}
+---
+# ── MCP servers in front of the REST backends ──────────────────────────
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: {{ .Release.Name }}-seats-fantaco-mcp
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "12"
+spec:
+  goTemplate: false
+  generators:
+    - list:
+        elements:
+{{- range $e := $seatList }}
+          - seat: {{ $e.seat | quote }}
+            namespace: {{ $e.namespace | quote }}
+{{- end }}
+  template:
+    metadata:
+      name: "seat-{{`{{seat}}`}}-fantaco-mcp"
+      namespace: {{ .Values.argocd.namespace }}
+      labels:
+        {{- include "openclaw.labels" . | nindent 8 }}
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: {{ .Values.argocd.project }}
+      source:
+        repoURL: {{ include "openclaw.repoURL" . }}
+        targetRevision: {{ include "openclaw.revision" . }}
+        path: {{ .Values.gitops.fantacoChartPath }}/fantaco-mcp
+        helm:
+          valuesObject:
+            finance: {enabled: false}
+            hrRecruiting: {enabled: false}
+            hrPolicy: {enabled: false}
+            salesPolicySearch: {enabled: false}
+            customer:
+              enabled: true
+              image:
+                repository: {{ printf "%s/mcp-server-customer" .Values.images.mcpPrefix | quote }}
+                tag: {{ .Values.images.mcpTag | quote }}
+            product:
+              enabled: true
+              image:
+                repository: {{ printf "%s/mcp-server-product" .Values.images.mcpPrefix | quote }}
+                tag: {{ .Values.images.mcpTag | quote }}
+            salesorder:
+              enabled: true
+              image:
+                repository: {{ printf "%s/mcp-server-sales-order" .Values.images.mcpPrefix | quote }}
+                tag: {{ .Values.images.mcpTag | quote }}
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: "{{`{{namespace}}`}}"
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true
+{{- end }}
+
+{{- if and .Values.components.openshell.enabled .Values.seats.sandboxed }}
+---
+{{/*
+── This seat's OpenShell workspace and its sandboxed claw ──────────────
+
+WAVE 19, AFTER THE KEY, AND THAT ORDER IS LOAD-BEARING. The provisioning hook
+mounts the maas-api-key Secret that components.seatKeys mints at wave 17, and a
+Secret that does not exist yet is a pod stuck at CreateContainerConfigError,
+not a retry. It is also after the gateway (wave -4), which it registers a
+workspace on.
+
+ONE WORKSPACE PER SEAT on the one cluster gateway, not a gateway per seat: the
+OpenShell Console is one-dashboard-to-one-gateway by design, so the workspace
+is the tenancy primitive. agentic-user<N> is 14-15 characters, inside the
+gateway's 19-character workspace-name cap, so openshellTenant.workspace uses
+the namespace unchanged rather than hashing it.
+
+prune: false, DELIBERATELY. A sandbox is live state on another namespace's
+gateway; pruning the ConfigMaps out from under a running sandbox leaves the
+sandbox up with no way to see the policy it is enforcing.
+*/}}
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: {{ .Release.Name }}-seats-openshell
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "19"
+spec:
+  goTemplate: false
+  generators:
+    - list:
+        elements:
+{{- range $e := $seatList }}
+          - seat: {{ $e.seat | quote }}
+            namespace: {{ $e.namespace | quote }}
+{{- end }}
+  template:
+    metadata:
+      name: "seat-{{`{{seat}}`}}-openshell"
+      namespace: {{ .Values.argocd.namespace }}
+      labels:
+        {{- include "openclaw.labels" . | nindent 8 }}
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: {{ .Values.argocd.project }}
+      source:
+        repoURL: {{ include "openclaw.repoURL" . }}
+        targetRevision: {{ include "openclaw.revision" . }}
+        path: {{ include "openclaw.basePath" . }}/components/openshell-tenant
+        helm:
+          valuesObject:
+            tenant:
+              namespace: "{{`{{namespace}}`}}"
+            openshell:
+              namespace: {{ .Values.components.openshell.namespace | default "openshell" | quote }}
+              # MUST MATCH the gateway's own workspaceMode. This copy decides
+              # only whether workspace-prereqs.yaml renders into the seat
+              # namespace; the gateway's value decides where the pod lands.
+              # Disagreeing is visible as ConfigurationPending, not as RBAC.
+              workspaceMode: {{ .Values.components.openshell.workspaceMode | default "shared" | quote }}
+            cluster:
+              appsDomain: {{ .Values.deployer.domain | quote }}
+            maas:
+              # RESOLVED HERE, not re-derived there, so the policy's
+              # allowlisted host and the agent config's baseUrl are the same
+              # string by construction. The component fails its own render if
+              # the two ever disagree.
+              gatewayHost: {{ include "openclaw.maasGatewayHost" . | quote }}
+              apiBase: {{ include "openclaw.maasApiBase" . | quote }}
+              model: {{ include "openclaw.maasModel" . | quote }}
+              {{- include "openclaw.modelLimits" . | nindent 14 }}
+              keySecretName: "maas-api-key"
+            console:
+              enabled: true
+              # AUDIENCE-SHAPED, and that is a broker requirement rather than
+              # a cosmetic one -- see openclaw.audienceCode. An attendee
+              # cannot tell a sandboxed seat from an operator one, and the
+              # broker does not have to care which it handed out. Still ONE
+              # DNS label, so the default *.apps wildcard certificate matches.
+              host: "claw-{{ include "openclaw.audienceCode" . }}-user{{`{{seat}}`}}.{{ .Values.deployer.domain }}"
+            tracing:
+              # Resolved through the SAME helper the operator seat uses, so a
+              # sandboxed claw and an operator claw export to the same
+              # collector by construction rather than by two values that have
+              # to be kept equal.
+              enabled: {{ and .Values.components.tracing.enabled .Values.seats.tracing.enabled }}
+              endpoint: {{ include "openclaw.traceEndpoint" . | quote }}
+              headers: ""
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: "{{`{{namespace}}`}}"
+      syncPolicy:
+        automated:
+          prune: false
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=false
+{{- end }}
+{{- end }}

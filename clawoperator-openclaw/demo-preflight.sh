@@ -242,6 +242,44 @@ for ci in "${!CLUSTER_IDS[@]}"; do
     fi
   fi
 
+  # ── Topology gate ────────────────────────────────────────────────────
+  # EVERY CHECK BELOW ASSUMES THE OPERATOR PATH, and on a sandboxed fleet
+  # that is not a few false negatives -- it is all of them. A sandboxed seat
+  # has no Claw CR (the `claws` CRD is not even installed), no
+  # deployment/instance, no app=claw or app=claw-proxy pods, no `audience`
+  # Route and no readable openclaw.json. The attendee entry point is the
+  # openshell-console Route instead.
+  #
+  # Before the guard, running this against a healthy 150-seat sandboxed
+  # cluster printed a solid wall of red and then "All 0/0 checks passed",
+  # because the subshell died at the first `oc exec deployment/instance`.
+  # Both halves lie, in opposite directions, at the same time.
+  #
+  # Porting the ~12 operator-path checks to the sandboxed topology is real
+  # work -- the heartbeat file and the seeded skill live INSIDE the sandbox
+  # and are not reachable with `oc exec deployment/instance` -- so this
+  # refuses rather than inventing checks nobody has validated.
+  if ! oc get crd claws.openclaw.dev >/dev/null 2>&1 \
+     && ! oc get crd claws.claw.redhat.com >/dev/null 2>&1; then
+    echo ""
+    echo -e "${RED}${BOLD}demo-preflight.sh does not support this cluster.${RESET}"
+    echo ""
+    echo "  No Claw CRD is installed, so these seats are SANDBOXED (OpenShell),"
+    echo "  not operator-managed. Every check in this script reads an"
+    echo "  operator-path object that does not exist here, so the results would"
+    echo "  be meaningless rather than merely incomplete."
+    echo ""
+    echo "  Use the GitOps verifier instead — it is written for this topology:"
+    echo ""
+    echo "      SEATS=<n> ./install-gitops.sh --verify"
+    echo ""
+    echo "  It proves sandboxes Ready, console proxies, per-seat MaaS keys, a"
+    echo "  real inference through the gateway, the log collector, the"
+    echo "  Limitador scrape label and the broker pool."
+    echo ""
+    exit 2
+  fi
+
   # ── Per-namespace checks (parallel) ──────────────────────────────────
   PREFLIGHT_TMPDIR=$(mktemp -d)
   MAX_PARALLEL="${PREFLIGHT_MAX_PARALLEL:-10}"
@@ -686,11 +724,26 @@ except: pass
   # Print results in namespace order and aggregate counts
   for NS in "${NAMESPACES[@]}"; do
     cat "${PREFLIGHT_TMPDIR}/${NS}.out"
+    # A MISSING .counts IS A FAILURE, NOT A ZERO. The per-namespace checks
+    # run in a subshell under `set -euo pipefail`, and that subshell writes
+    # its counts as its LAST act. Any unguarded non-zero command therefore
+    # kills it silently, the file never appears, and this loop used to just
+    # skip it -- so every check printed a red X, nothing was counted, and the
+    # summary announced "All 0/0 checks passed" in green and exited 0.
+    #
+    # That is the worst possible output: the one run where the script learned
+    # nothing is the one that looks perfect. Seen on rosa-jm92h 2026-12-15,
+    # where `oc exec deployment/instance` (an operator-path object a sandboxed
+    # seat does not have) killed the subshell at the heartbeat check.
     if [[ -f "${PREFLIGHT_TMPDIR}/${NS}.counts" ]]; then
       read -r P F < "${PREFLIGHT_TMPDIR}/${NS}.counts"
       TOTAL_PASS=$((TOTAL_PASS + P))
       TOTAL_FAIL=$((TOTAL_FAIL + F))
       TOTAL_CHECKS=$((TOTAL_CHECKS + P + F))
+    else
+      echo -e "  ${RED}✗ preflight ABORTED for ${NS} before it finished — results above are incomplete${RESET}"
+      TOTAL_FAIL=$((TOTAL_FAIL + 1))
+      TOTAL_CHECKS=$((TOTAL_CHECKS + 1))
     fi
   done
 

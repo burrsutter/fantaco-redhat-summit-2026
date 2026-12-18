@@ -6,12 +6,29 @@ This file created due to the use of Codex CLI
 
 | | where | model |
 | --- | --- | --- |
-| scripts fleet | **here**, `clawoperator-openclaw/*.sh` | one cluster, N seats, imperative |
-| all-in-one GitOps | branch `feat/gitops-openclaw-demo`, `clawoperator-openclaw/gitops` | one cluster, N seats, Argo |
+| scripts fleet | `clawoperator-openclaw/*.sh` (also on branch `main`) | one cluster, N seats, imperative |
+| all-in-one GitOps | **this branch** `feat/gitops-openclaw-demo`, `clawoperator-openclaw/gitops` | one cluster, N seats, Argo |
 | tenant GitOps | `rhpds/openclaw-on-openshift-gitops` `main` | one namespace per RHDP order |
 
-They drift silently. Anything attendee-visible must match in all three: the
-`maas-api-key` Secret, the `maas` Claw credential, the preview8 image.
+They drift silently and nothing warns you. On 30 Nov 2026 this tree was found
+shipping **no plugins block at all** — `diagnostics.otel.enabled: true`
+described an exporter that was never loaded, so there were no traces, and the
+ServiceMonitor scraped a 404 on every seat. Both bugs had been fixed in rhpds
+weeks earlier.
+
+Anything attendee-visible must match in all three: the `maas-api-key` Secret,
+the `maas` Claw credential, the preview8 image. **Grep for every copy before
+changing a default** — `keySecretName` is pinned in FOUR places in this tree
+(`values.yaml`, `components/seat`, `components/seat-keys`,
+`templates/seat-applicationsets.yaml`), one more than rhpds has.
+
+NOTE THIS BRANCH CARRIES BOTH HALVES. The scripts live here too, and the
+all-in-one model runs them ALONGSIDE Argo (`deploy-broker-ocp.sh`,
+`update-broker-ocp.sh`, `audience-reset.sh`). So a name has to match between
+`clawoperator-openclaw/gitops/` and `clawoperator-openclaw/*.sh` on this
+branch, not just across repos. That split is exactly what bit on 30 Nov: the
+chart was renamed to `maas-api-key` while the scripts still wrote
+`litellm-api-key`.
 
 **What the scripts have that neither GitOps tree does** (as of 30 Nov 2026):
 per-key MaaS usage attribution and the log-based usage dashboards
@@ -19,35 +36,33 @@ per-key MaaS usage attribution and the log-based usage dashboards
 trees carry only a `HANDOFF-maas-usage-logs.md`), the GenAI playground, and
 all event-day ops (audience reset, soft reset, skill contest, heartbeat).
 
-**What the scripts still lack:** the preview8 image. They are on preview7 and
-install `diagnostics-prometheus` by npm at runtime
-(`enable-prometheus.sh`, and inside `audience-reset.sh`), which needs npm
-egress, costs boot time, and is lost on every pod restart. Both GitOps trees
-now bundle it in the image.
-
 ### Direction (30 Nov 2026)
 
-The target is **one big all-in-one cluster with nodes scaled to user count**,
-built the way `feat/gitops-openclaw-demo` does it. Tenant-per-order is retired
-once an AgnosticV item exists that does that scaling. All three are maintained
-until then.
+**This tree is the future.** The target is one big all-in-one cluster with
+nodes scaled to the user count; tenant-per-order is retired once an AgnosticV
+item exists that does that scaling. All three are maintained until then.
 
-Multi-cluster was evaluated and rejected for presenter use.
-`update-broker-ocp.sh` genuinely supports it — `clusters.csv` is
-`cluster_id,kubeconfig_path`, routes from every listed cluster are merged into
-one hub broker, and because it `oc cp`s the CSV into the pod and reloads from
-inside, it never meets the `/admin` X-Forwarded-For 403 that blocks external
-admin calls. The blocker is operational: it needs a workstation holding a
-logged-in kubeconfig per cluster, re-run after every seat change, and Argo
-cannot do that step. All clusters would also have to share one
-`audience.code`, since the broker derives the audience from the route
-hostname `claw-<code>-<user>`.
+Multi-cluster was evaluated and rejected. `update-broker-ocp.sh` really does
+support it (`clusters.csv` = `cluster_id,kubeconfig_path`, routes merged into
+one hub broker, `oc cp` + reload from inside the pod, so it never meets the
+`/admin` X-Forwarded-For 403 that blocks external admin calls). But it needs a
+workstation holding a logged-in kubeconfig per cluster and a re-run after
+every seat change — Argo cannot do that step, so it is not something to hand a
+presenter. All clusters would also have to share one `audience.code`, since
+the broker derives the audience from the route hostname `claw-<code>-<user>`.
 
-Sizing for the single big cluster, measured with 10 seats: **12 pods per
-seat**, 0.59 CPU and 2.73 GiB requests, ~396-pod platform baseline. **Pods
-bind before CPU or memory** — `nodes = ceil((396 + 12 * users) / (250 * 0.85))`,
-so ~7.5 nodes of 16c/62Gi at 100 users. The cheapest lever is raising kubelet
-`maxPods` above its 250 default.
+Sizing, measured on a 10-seat cluster: **12 pods per seat** (per-seat in this
+tree too — the ApplicationSet renders `seat-<n>-fantaco-app` and
+`-fantaco-mcp`), 0.59 CPU and 2.73 GiB requests, on a ~396-pod platform
+baseline. **Pods bind before CPU or memory**:
+
+    nodes = ceil((396 + 12 * users) / (250 * 0.85))
+
+~7.5 nodes of 16c/62Gi at 100 users. The cheapest lever is raising kubelet
+`maxPods` above the 250 default, not adding nodes. Second lever, with a demo
+cost: `components.seats.fantacoApp` already exists as a flag — sharing the
+FantaCo backends would drop 9 of the 12 pods, but attendees would then see
+each other's writes.
 
 Note `analyze-cluster-capacity.sh` needs `LC_ALL=C` on an Italian-locale Mac,
 or printf rejects `9.00` as "numero non valido".

@@ -1,0 +1,158 @@
+{{- if .Values.rhoai.aiGatewayResources.enabled }}
+{{/*
+THE AI GATEWAY CONTROLLER CANNOT FIT IN ITS OWN LIMIT ON A FLEET.
+
+RHOAI 3.6.0 ships ai-gateway-controller with limits.memory 256Mi. That is
+enough for a handful of namespaces and not enough for a seat fleet: the
+controller watches MaasTenantConfig, ExternalModel, AIGuardrail, HTTPRoute,
+Secrets, ConfigMaps and Services across every namespace, and builds those
+caches at startup. On rosa-jm92h, 150 namespaces, it OOMKilled 227 times in
+20 hours and never once reached Ready.
+
+IT IS SILENT, AND IT IS SILENT IN THE WORST WAY. The container logs end
+mid-startup on an ordinary "Starting EventSource" line -- no error, no panic,
+no stack. The only evidence is `lastState.terminated.exitCode: 137`. Check
+the exit code before reading the logs; the logs will tell you nothing.
+
+WHAT IT TAKES DOWN. Nothing in the demo path reports the real cause:
+  ai-gateway-controller 0/1
+    -> DSC aigateway 1/2 deployments, modelsAsAService "not yet available"
+    -> ExternalModel provider Pending ("backend is not ready")
+    -> MaaSModelRef Unhealthy, MaaSSubscription Failed
+    -> the gateway answers "Failed to select subscription"
+    -> every seat 404s on a model that is published and Ready in git
+Argo stays green throughout: none of these objects belong to it.
+
+WHY A HOOK AND NOT A VALUE. The DataScienceCluster v2 schema has no resource
+knob -- aigateway exposes only aiGrid, batchGateway, managementState and
+modelsAsAService -- and the Deployment is created by the RHOAI operator, not
+by this chart. A hook that patches it afterwards is the only lever. Measured:
+the RHOAI operator does NOT revert the patch once applied.
+
+RE-RUNS ON EVERY SYNC ON PURPOSE. An operator upgrade recreates the
+Deployment at the shipped default, and that Deployment is not in Argo's
+inventory, so no drift is ever detected. This is also why
+components.rhoai.installPlanApproval exists: an unattended upgrade is how
+this happened in the first place.
+*/}}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: aigateway-resources
+  namespace: {{ .Values.rhoai.aiGatewayResources.namespace }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "0"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: aigateway-resources
+  namespace: {{ .Values.rhoai.aiGatewayResources.namespace }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "0"
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: aigateway-resources
+  namespace: {{ .Values.rhoai.aiGatewayResources.namespace }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "0"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: aigateway-resources
+subjects:
+  - kind: ServiceAccount
+    name: aigateway-resources
+    namespace: {{ .Values.rhoai.aiGatewayResources.namespace }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: aigateway-resources
+  namespace: {{ .Values.rhoai.aiGatewayResources.namespace }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "12"
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 1800
+  template:
+    spec:
+      serviceAccountName: aigateway-resources
+      restartPolicy: Never
+      containers:
+        - name: patch
+          image: {{ .Values.images.cli }}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -uo pipefail
+              NS={{ .Values.rhoai.aiGatewayResources.namespace | quote }}
+              DEP={{ .Values.rhoai.aiGatewayResources.deployment | quote }}
+              WANT_MEM={{ .Values.rhoai.aiGatewayResources.memoryLimit | quote }}
+              WANT_REQ={{ .Values.rhoai.aiGatewayResources.memoryRequest | quote }}
+
+              # The Deployment is created by the RHOAI operator reconciling the
+              # DSC, which happens after this chart's sync. Wait rather than
+              # fail: on a cold install the operator is still coming up.
+              for i in $(seq 1 60); do
+                oc get deploy "$DEP" -n "$NS" >/dev/null 2>&1 && break
+                [ "$i" = 60 ] && { echo "deploy/$DEP never appeared in $NS after 10m"; exit 0; }
+                sleep 10
+              done
+
+              CUR=$(oc get deploy "$DEP" -n "$NS" \
+                      -o jsonpath='{.spec.template.spec.containers[0].resources.limits.memory}' 2>/dev/null || true)
+              echo "current limits.memory=${CUR:-unset}  want=$WANT_MEM"
+
+              # Compare in bytes, so this does not downgrade a cluster that
+              # already has more, and does not churn one that is already right.
+              tobytes() {
+                case "$1" in
+                  *Gi) echo $(( ${1%Gi} * 1024 * 1024 * 1024 ));;
+                  *Mi) echo $(( ${1%Mi} * 1024 * 1024 ));;
+                  *Ki) echo $(( ${1%Ki} * 1024 ));;
+                  ''|*[!0-9]*) echo 0;;
+                  *) echo "$1";;
+                esac
+              }
+              C=$(tobytes "${CUR:-0}"); W=$(tobytes "$WANT_MEM")
+              if [ "$C" -ge "$W" ] 2>/dev/null; then
+                echo "already at or above $WANT_MEM -- nothing to do"
+                exit 0
+              fi
+
+              oc patch deploy "$DEP" -n "$NS" --type strategic -p \
+                "{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"manager\",\"resources\":{\"limits\":{\"memory\":\"$WANT_MEM\"},\"requests\":{\"memory\":\"$WANT_REQ\"}}}]}}}}" \
+                  && echo "patched $DEP to limits.memory=$WANT_MEM" \
+                  || { echo "patch failed"; exit 1; }
+
+              # READ IT BACK. A patch that is accepted and then reconciled away
+              # by the operator looks identical to one that worked.
+              sleep 10
+              NOW=$(oc get deploy "$DEP" -n "$NS" \
+                      -o jsonpath='{.spec.template.spec.containers[0].resources.limits.memory}' 2>/dev/null || true)
+              if [ "$NOW" = "$WANT_MEM" ]; then
+                echo "verified: limits.memory=$NOW"
+              else
+                echo "WARNING: patch did not stick (now ${NOW:-unset}) -- the operator may own this field"
+              fi
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+{{- end }}

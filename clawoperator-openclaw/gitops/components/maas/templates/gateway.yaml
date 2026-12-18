@@ -1,0 +1,172 @@
+{{/*
+Prerequisite 1 of 5: the Gateway.
+
+The RHOAI docs reference this gateway (§1.3) but nothing creates it, and
+nothing tells you it is missing — the MaaS components simply never serve.
+*/}}
+{{- $gwLabel := printf "maas.opendatahub.io/gateway-access-%s" .Values.maas.tenantNamespace }}
+{{- if .Values.maas.createGatewayClass }}
+---
+# A bare OCP cluster has NO GatewayClass. maas-bootstrap.sh looks one up
+# and exits if it finds none — which is correct for a script and useless
+# for GitOps, so the chart creates it.
+#
+# Creating a GatewayClass on controller openshift.io/gateway-controller/v1
+# is what makes the Ingress Operator install the Gateway API
+# implementation. Without it the Gateway below is accepted and never
+# programmed: no Service, no address, and the MaaS components look
+# healthy while nothing is reachable.
+#
+# On a cluster where RHOAI has already created data-science-gateway-class
+# this is a harmless second class; set maas.gatewayClassName to that one
+# and maas.createGatewayClass to false if you would rather reuse it.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: {{ .Values.maas.gatewayClassName }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+spec:
+  controllerName: openshift.io/gateway-controller/v1
+{{- end }}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.maas.tenantNamespace }}
+  labels:
+    # Makes the namespace show up under Projects in the RHOAI
+    # dashboard. Without it the MaaS tenant is invisible there even
+    # though the model is published and Ready.
+    opendatahub.io/dashboard: "true"
+    # Prerequisite 3 of 5: without this label the gateway's listener
+    # refuses HTTPRoutes from this namespace, because the listener selects
+    # namespaces rather than allowing all.
+    {{ $gwLabel }}: "true"
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.maas.infraNamespace }}
+  labels:
+    {{ $gwLabel }}: "true"
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ .Values.maas.gatewayName }}
+  namespace: {{ .Values.maas.gatewayNamespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"
+    # Stops the ODH Model Controller overriding MaaS-managed auth policies.
+    opendatahub.io/managed: "false"
+    # Enables TLS between the Gateway and Authorino.
+    security.opendatahub.io/authorino-tls-bootstrap: "true"
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+spec:
+  gatewayClassName: {{ .Values.maas.gatewayClassName }}
+{{- if eq .Values.maas.gatewayServiceType "ClusterIP" }}
+  # Keep the Gateway's Service off LoadBalancer and expose it with a Route
+  # instead (see route.yaml). The openshift-default GatewayClass otherwise
+  # creates a type=LoadBalancer Service, which is invisible on ROSA because AWS
+  # provisions an ELB and Route53 auto-creates the DNS record — and fatal
+  # anywhere without a cloud load balancer. Measured on cluster-sdglg
+  # (platform=BareMetal/CNV, publicZone and privateZone both unset):
+  #   Programmed=False AddressNotAssigned
+  #   LoadBalancerReady=False "The LoadBalancer service is pending"
+  #   DNSReady=False "No DNS zones are defined in the cluster dns config"
+  # The Service stays <pending> forever, the MaaS sync parks on the Gateway
+  # health gate, and nothing after it is ever created — no model, so no key,
+  # so every seat's Claw fails CredentialsResolved. Setting ClusterIP flipped
+  # Programmed to True immediately. This is the same mechanism RHOAI already
+  # uses for data-science-gateway via data-science-gateway-config.
+  infrastructure:
+    parametersRef:
+      group: ""
+      kind: ConfigMap
+      name: {{ .Values.maas.gatewayName }}-config
+{{- end }}
+  listeners:
+    - name: https
+      hostname: {{ .Values.maas.gatewayHost | quote }}
+      port: 443
+      protocol: HTTPS
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              {{ $gwLabel }}: "true"
+{{- if .Values.maas.tlsSecretName }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: {{ .Values.maas.tlsSecretName }}
+{{- else }}
+      # No tlsSecretName given. The listener needs one, so this renders a
+      # service-ca minted cert name; annotate the gateway's Service to
+      # have it issued, or set maas.tlsSecretName to the cluster's
+      # ingress wildcard secret (preferred — a service-ca cert's subject
+      # is the internal Service name and every external client fails
+      # verification without -k).
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: {{ printf "%s-service-tls" .Values.maas.gatewayName }}
+{{- end }}
+{{- if eq .Values.maas.gatewayServiceType "ClusterIP" }}
+---
+# Pins the Gateway's Service to ClusterIP. Referenced by the Gateway's
+# infrastructure.parametersRef above.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Values.maas.gatewayName }}-config
+  namespace: {{ .Values.maas.gatewayNamespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+data:
+  service: |
+    spec:
+      type: ClusterIP
+---
+# Route in front of the ClusterIP Gateway Service. passthrough, because the
+# Gateway terminates TLS itself for {{ .Values.maas.gatewayHost }}.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ .Values.maas.gatewayName }}
+  namespace: {{ .Values.maas.gatewayNamespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "6"
+    # Inference streams outlive HAProxy's 30s default `timeout server`.
+    # passthrough puts HAProxy in TCP mode so `timeout tunnel` (1h) applies
+    # and we are fine today — but that is a side effect of the termination
+    # mode, not a decision. Pin it, so switching to edge/reencrypt later does
+    # not silently start truncating long generations mid-stream.
+    haproxy.router.openshift.io/timeout: {{ .Values.maas.gatewayRouteTimeout | quote }}
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+spec:
+  host: {{ .Values.maas.gatewayHost | quote }}
+  to:
+    kind: Service
+    name: {{ .Values.maas.gatewayName }}-{{ .Values.maas.gatewayClassName }}
+    weight: 100
+  port:
+    targetPort: 443
+  tls:
+    termination: passthrough
+    insecureEdgeTerminationPolicy: Redirect
+{{- end }}

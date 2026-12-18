@@ -1,0 +1,122 @@
+# Platform half of the OpenShell add-on.
+#
+# FORWARDED VALUES LIVE IN MORE THAN ONE PLACE. openshell.namespace,
+# openshell.cliVersion and openshell.sandboxImage are each pinned in
+# cluster/values.yaml and tenant/values.yaml as well. The copy here is the
+# LOSING one whenever the cluster chart forwards over it -- changing only this
+# file is the exact silent no-op ADR A9 records. Grep for every copy.
+
+openshell:
+  # Where the gateway, the console and EVERY sandbox pod live.
+  #
+  # One namespace for all sandboxes is not a choice we get to make per tenant:
+  # server.sandboxNamespace is a single gateway-level value, so sandbox pods
+  # cannot be placed in the namespace of the tenant that owns them. Isolation is
+  # workspace membership plus the per-sandbox policy, not the namespace.
+  namespace: "openshell"
+  # Service and ports of the gateway, as the chart names them for release
+  # `openshell` (openshell.fullname collapses to `openshell`).
+  gatewayService: "openshell"
+  gatewayPort: 8080
+  metricsPort: 9090
+  # Created by the upstream chart as <fullname>-sandbox, in the sandbox
+  # namespace. Named here because the SCC grant has to reference it by name.
+  sandboxServiceAccount: "openshell-sandbox"
+  # MUST TRACK THE GATEWAY CHART'S MINOR. The CLI and the gateway ship from one
+  # OpenShell release and their wire protocol is not stable across minors -- a
+  # 0.0.x CLI against a 0.1.x gateway fails with "missing authorization header"
+  # and worse. Bump this, components.openshell.gatewayRevision in
+  # cluster/values.yaml and openshell.cliVersion in tenant/values.yaml together.
+  cliVersion: "0.1.9"
+
+operator:
+  # Red Hat Agent Sandbox operator: the controller behind the
+  # sandboxes.agents.x-k8s.io CRD that OpenShell drives.
+  enabled: true
+  namespace: "openshift-operators"
+  # `preview-0.9` is the ONLY channel the packagemanifest advertises. There is
+  # no `stable`; do not "upgrade" it to one.
+  channel: "preview-0.9"
+  source: "redhat-operators"
+  sourceNamespace: "openshift-marketplace"
+  # 40 x 15s = 10 minutes. The CRD can take minutes to register after OLM
+  # resolves the CSV.
+  waitPolls: 40
+
+# The gateway's Ed25519 sandbox-JWT signing keypair.
+#
+# WHY A HOOK OF OUR OWN AND NOT THE CHART'S. The upstream chart ships
+# templates/certgen.yaml, which is gated on
+# `if or .Values.pkiInitJob.enabled .Values.certManager.enabled` -- both are
+# false here, so it does not render at all and NOTHING creates the secret. It is
+# also a Helm hook (`helm.sh/hook: pre-install`), and Helm hooks are not Argo's.
+# So this runs upstream's own `generate-certs --jwt-only` as an Argo PreSync
+# hook: the same code path, the same output format, under the right lifecycle.
+jwt:
+  secretName: "openshell-jwt-keys"
+  # The gateway image, used ONLY to generate the keypair. Pinned to the same
+  # release as the chart.
+  image: "ghcr.io/nvidia/openshell/gateway:0.1.9"
+
+# The gateway's credential-storage key-encryption key.
+#
+# The upstream chart generates this Secret itself, with `randBytes 32` plus a
+# `lookup` to reuse an existing value -- and `lookup` is empty under Argo's
+# client-side render, so the key is REGENERATED on every sync and the gateway
+# loses the credential store it already wrote. We mint it once with a
+# create-if-absent hook and point the chart at it through
+# server.credentialStorage.existingSecret, which is the chart's own documented
+# GitOps path. See components/openshell/templates/credential-kek-job.yaml.
+#
+# THE SECRET NAME IS FORWARDED. cluster/templates/platform-applications.yaml
+# passes it to the GATEWAY chart as server.credentialStorage.existingSecret;
+# the two must agree or the StatefulSet mounts a Secret nothing created and the
+# pod sits in ContainerCreating. Grep for both before renaming.
+credentialStorage:
+  # THE NAME IS THE SWITCH. Empty disables the hook and falls back to the
+  # chart's own generated Secret, which is the regenerate-every-sync behaviour
+  # described above -- correct only for a non-Argo install. There is no separate
+  # `enabled` flag on purpose: a flag that can disagree with the name forwarded
+  # to the gateway would mount a Secret nothing created and leave the pod in
+  # ContainerCreating.
+  secretName: "openshell-credential-kek"
+  # Fixed by the gateway chart (_helpers.tpl: credentialStorageKeyEncryptionKeySecretKey
+  # returns this literal). Not ours to choose.
+  secretKey: "key-encryption-key"
+  image: "image-registry.openshift-image-registry.svc:5000/openshift/cli:latest"
+
+networkPolicy:
+  # Ingress fence around the gateway. The gateway accepts unauthenticated calls
+  # (see the Application's values in cluster/templates/platform-applications.yaml
+  # for why), so anything that can open a TCP connection to port 8080 can create
+  # a sandbox, exec into one, or swap a policy. Without this, every pod on the
+  # cluster can reach a ClusterIP Service.
+  enabled: true
+  # The provisioning hooks run in TENANT namespaces and must reach the gateway,
+  # so same-namespace ingress is not enough. Tenant namespaces carry this label
+  # from components/seat/templates/namespace.yaml.
+  tenantNamespaceLabelKey: "demo.redhat.com/application"
+  tenantNamespaceLabelValue: "openclaw-on-openshift"
+  # The label the OpenShell Kubernetes driver puts on namespaces IT creates in
+  # workspaceMode "managed". Not ours to choose -- read off a live
+  # driver-created namespace, which carried exactly:
+  #   openshell.ai/managed-by=openshell
+  #   openshell.ai/gateway-id=openshell
+  #   openshell.ai/sandbox-workspace=user-x87dt-claws
+  # The value is the gateway chart's fullname, so it moves if the gateway
+  # release is ever renamed. See netpol.yaml for why the fence needs it: without
+  # this source, managed mode brings up a sandbox whose supervisor cannot reach
+  # the gateway, and the only visible symptom is in the sandbox pod's log.
+  managedNamespaceLabelKey: "openshell.ai/managed-by"
+  managedNamespaceLabelValue: "openshell"
+
+toolsPod:
+  # One pod carrying the pinned openshell CLI.
+  #
+  # THERE IS NO WORKBENCH IN THIS DEMO. fedaura drove everything from a
+  # code-server workbench with the CLI on its PVC; a tenant here gets a Claw, MCP
+  # servers and a Route, and no terminal. This pod is where verify-openshell.sh
+  # and a human run `openshell` by hand, and it removes any need for a
+  # port-forward. One pod at platform level, not per tenant.
+  enabled: true
+  image: "image-registry.openshift-image-registry.svc:5000/openshift/cli:latest"

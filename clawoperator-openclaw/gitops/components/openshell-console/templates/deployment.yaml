@@ -1,0 +1,124 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openshell-console
+  namespace: {{ .Values.openshell.namespace }}
+  labels:
+    {{- include "console.labels" . | nindent 4 }}
+    app: openshell-console
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: openshell-console
+  template:
+    metadata:
+      labels:
+        {{- include "console.labels" . | nindent 8 }}
+        app: openshell-console
+    spec:
+      serviceAccountName: openshell-console
+      # MUST BE MOUNTED, and the upstream chart turns it OFF. oauth-proxy's
+      # --openshift-service-account flag reads this token to authenticate to the
+      # cluster's OAuth server and to run the SubjectAccessReview; with
+      # automountServiceAccountToken: false the proxy crashes at startup.
+      automountServiceAccountToken: true
+      # NO podSecurityContext and NO runAsUser anywhere in this pod: restricted-v2
+      # assigns the UID and fsGroup from the namespace's range, and the upstream
+      # chart's hardcoded fsGroup 1000 / runAsUser 1000 fail admission here. This
+      # is the same delta as the gateway's podSecurityContext/securityContext
+      # nulls, and upstream ships ci/values-openshift-scc.yaml for it.
+      volumes:
+        - name: cookie
+          secret:
+            secretName: {{ .Values.authProxy.cookieSecretName }}
+      containers:
+        - name: console
+          image: {{ .Values.console.image | quote }}
+          env:
+            - name: PORT
+              value: {{ .Values.console.port | quote }}
+            # LOOPBACK. The BFF is relay-only: it never validates a token and
+            # never authorizes -- the gateway does both. Trusting the proxy is
+            # only sound while the proxy is the sole network path to it, so the
+            # Service and the NetworkPolicy expose the proxy's port and this one
+            # is not reachable from outside the pod.
+            - name: LISTEN_ADDRESS
+              value: "127.0.0.1"
+            # The one switch the upstream chart cannot set. See values.yaml for
+            # what it costs: no per-user identity, every viewer a platform admin.
+            - name: AUTH_DISABLED
+              value: "true"
+            - name: OPENSHELL_GATEWAY_URL
+              value: {{ include "console.gatewayURL" . | quote }}
+            - name: LOGOUT_URL
+              value: {{ .Values.console.logoutURL | quote }}
+            # Turns on the Proposals tab. See values.yaml: without it the tab
+            # is empty however many hosts were denied, which looks like the
+            # audit trail is broken rather than a feature being off.
+            - name: FEATURE_DRAFT_POLICY
+              value: {{ .Values.console.featureDraftPolicy | quote }}
+          # The image's own loopback self-check, copied from the upstream chart's
+          # probes.*.dashboardCommand -- including its fallback to the old
+          # binary name, because the two coexist across the 0.1 line.
+          startupProbe: &probe
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - 'if [ -x /usr/local/bin/console ]; then exec /usr/local/bin/console --healthcheck; elif [ -x /usr/local/bin/openshell-dashboard ]; then exec /usr/local/bin/openshell-dashboard --healthcheck; else echo console-healthcheck-binary-not-found >&2; exit 127; fi'
+            failureThreshold: 30
+            periodSeconds: 2
+            timeoutSeconds: 3
+          readinessProbe: *probe
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: "1", memory: 1Gi}
+        - name: oauth-proxy
+          image: {{ .Values.authProxy.image | quote }}
+          args:
+            - --provider=openshift
+            # Plain HTTP on the pod network, TLS at the Route. --https-address
+            # must be cleared explicitly or the proxy also binds :8443 with a
+            # certificate it does not have.
+            - --http-address=:{{ .Values.authProxy.port }}
+            - --https-address=
+            - --upstream=http://127.0.0.1:{{ .Values.console.port }}
+            - --openshift-service-account=openshell-console
+            {{- if .Values.authProxy.sar }}
+            - --openshift-sar={{ .Values.authProxy.sar }}
+            {{- end }}
+            - --cookie-secret-file=/etc/proxy/secrets/session_secret
+            # The browser-facing URL is HTTPS at the router, so Secure cookies
+            # are correct even though this listener is plaintext.
+            - --cookie-secure=true
+            - --pass-user-headers=true
+            - --pass-access-token=true
+            # One provider, so the interstitial "Log in with OpenShift" page is
+            # a click for nothing.
+            - --skip-provider-button=true
+            # NO --skip-auth-regex. There was one here for ^/healthz, and it
+            # exempted nothing that exists: measured against the live Route on
+            # cluster-dm7hf, /healthz and /healthzzz both return the SAME 743
+            # bytes of SPA index.html, because this console has no health
+            # endpoint and serves the app shell for any unmatched path. The
+            # regex was also unanchored, so every path starting with /healthz
+            # skipped auth. Both probes above are `exec` straight into the
+            # console container, so nothing reaches the app through the proxy
+            # unauthenticated, and nothing needs an exemption. Path traversal
+            # was tested too (/healthz/../v1/workspaces -> 302 to OAuth), so
+            # this was not exploitable -- it was just surface with no use.
+          ports:
+            - name: public
+              containerPort: {{ .Values.authProxy.port }}
+              protocol: TCP
+          volumeMounts:
+            - name: cookie
+              mountPath: /etc/proxy/secrets
+              readOnly: true
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}

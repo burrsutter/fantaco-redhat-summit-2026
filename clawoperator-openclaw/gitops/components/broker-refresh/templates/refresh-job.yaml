@@ -1,0 +1,268 @@
+{{/*
+Fill the session broker's pool with this cluster's seats.
+
+THE LAST IMPERATIVE STEP, AND THE REASON IT WAS ONE. components/broker
+deploys the broker; it cannot populate it, because the pool is runtime state:
+the broker reads a CSV at /var/lib/route-lb/routes.csv INSIDE ITS OWN POD,
+which is not mounted from anywhere -- it is copied in. Until now that copy
+was update-broker-ocp.sh, run by hand, and a cluster that installed perfectly
+had an empty dashboard until someone remembered.
+
+ONE HOOK FOR THE WHOLE FLEET, NOT ONE PER SEAT, and that is the single
+difference from the tenant tree's version of this file. There, tenants arrive
+one at a time and each announces itself at the end of its own creation. Here
+all N seats are created together by an ApplicationSet, so N per-seat hooks
+would each rebuild the entire pool from whatever existed at that instant and
+race each other to `oc cp` it in -- at 100 seats, 100 writers to one file,
+last one wins, and the winner is whichever seat happened to finish last.
+
+IT DOES NOT SURVIVE A BROKER RESTART, which is why the ConfigMap below
+exists. A rolled broker pod comes back with whatever was baked into the
+image. The ConfigMap is the durable record, so a restart is repairable
+without a resync -- and so a future broker version can mount it instead.
+
+RELOAD, NEVER RESET. On a first install they are equivalent: nobody is
+connected yet. On a re-sync they are not. /admin/reset wipes every
+assignment, so a selfHeal during an event would silently unassign every
+attendee mid-session and hand their seats to the next arrivals. /admin/reload
+adds routes and leaves assignments alone.
+*/}}
+{{- $brokerNs := .Values.broker.namespace }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: broker-refresh
+  namespace: {{ $brokerNs }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "0"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: broker-refresh
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "0"
+rules:
+  # Everything is cluster-scoped because the pool is the whole cluster: a
+  # partial CSV would drop every seat it did not see.
+  - apiGroups: ["apps"]
+    # The script gates on `oc get deployment <broker>`, and `if ! oc get`
+    # cannot tell Forbidden from absent -- without this the hook announces
+    # "no broker, nothing to refresh" and exits 0 on a cluster whose broker
+    # is running fine.
+    resources: ["deployments"]
+    verbs: ["get", "list"]
+  - apiGroups: ["route.openshift.io"]
+    resources: ["routes"]
+    verbs: ["get", "list"]
+  - apiGroups: ["claw.sandbox.redhat.com"]
+    resources: ["claws"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods", "namespaces"]
+    verbs: ["get", "list"]
+  # cp and the reload call are both exec.
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "create", "update", "patch"]
+  # A sandboxed seat keeps its #token in a Secret, not on a Claw CR.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: broker-refresh
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "0"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: broker-refresh
+subjects:
+  - kind: ServiceAccount
+    name: broker-refresh
+    namespace: {{ $brokerNs }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  # No input checksum in the name, deliberately: this is meant to re-run on
+  # every sync. Routes change, and re-registering is cheap and idempotent.
+  name: broker-refresh
+  namespace: {{ $brokerNs }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/sync-wave: "10"
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 3
+  # 24h, not the default: these Jobs self-deleted before anyone could read
+  # why registration failed, leaving only a green Application.
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      serviceAccountName: broker-refresh
+      restartPolicy: OnFailure
+      containers:
+        - name: refresh
+          image: {{ .Values.images.cli | quote }}
+          env:
+            - name: BROKER_NS
+              value: {{ $brokerNs | quote }}
+            - name: BROKER_DEPLOY
+              value: {{ .Values.broker.deployment | quote }}
+            - name: ROUTE_NAME
+              value: {{ .Values.broker.audienceRouteName | quote }}
+            - name: SANDBOX_ROUTE_NAME
+              value: {{ .Values.broker.sandboxRouteName | quote }}
+            - name: SANDBOX_TOKEN_SECRET
+              value: {{ .Values.broker.sandboxTokenSecret | quote }}
+            - name: EXPECTED
+              value: {{ .Values.seats.count | quote }}
+            - name: WAIT_POLLS
+              value: {{ .Values.broker.waitPolls | quote }}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -euo pipefail
+
+              if ! oc get deployment "$BROKER_DEPLOY" -n "$BROKER_NS" >/dev/null 2>&1; then
+                echo "ERROR: no deployment/$BROKER_DEPLOY in $BROKER_NS." >&2
+                exit 1
+              fi
+
+              # ---- discover every seat route -------------------------------
+              # BOTH ROUTE NAMES. An operator seat exposes `audience`; a
+              # sandboxed one exposes the OpenShell Console Route and has no
+              # `audience` at all, because the seat chart skips the Claw CR
+              # that would have produced it.
+              #
+              # AND THE HOST MUST LOOK LIKE A SEAT. The PLATFORM admin Console
+              # in the openshell namespace is ALSO named openshell-console, so
+              # a name-only match registers the presenter dashboard as a seat.
+              # That is worse than one junk row: it sorts first, and broker-pg
+              # takes the audience id from routes[0] --
+              #   routes[0].public_host.match(/^claw-([a-z0-9]+)-/)
+              # -- which openshell-console-openshell does not match, so
+              # audience_id comes back null and the shared /<code> URL dies for
+              # every seat. Measured on cluster-fk7xj: 11 routes, audience None.
+              #
+              # --field-selector, NOT `oc get route NAME -A`: that form is
+              # rejected outright with "a resource cannot be retrieved by name
+              # across all namespaces".
+              discover() {
+                { oc get route -A --field-selector "metadata.name=${ROUTE_NAME}" \
+                    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.spec.host}{"\n"}{end}' 2>/dev/null || true
+                  oc get route -A --field-selector "metadata.name=${SANDBOX_ROUTE_NAME}" \
+                    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.spec.host}{"\n"}{end}' 2>/dev/null || true
+                } | awk '$2 ~ /^claw-[a-z0-9]+-/ && !seen[$1]++'
+              }
+
+              token_for() {
+                local ns="$1" tok raw
+                tok=$(oc get claw instance -n "$ns" -o jsonpath='{.status.url}' 2>/dev/null \
+                        | grep -o '#token=.*' || true)
+                if [ -z "${tok:-}" ]; then
+                  raw=$(oc get secret "${SANDBOX_TOKEN_SECRET}" -n "$ns" \
+                          -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null || true)
+                  [ -n "${raw:-}" ] && tok="#token=${raw}"
+                fi
+                printf '%s' "${tok:-}"
+              }
+
+              # ---- WAIT FOR THE WHOLE FLEET, NOT FOR ONE SEAT ---------------
+              # The tenant tree's version of this hook waits only for its own
+              # token, because a later tenant's run repairs the earlier ones.
+              # Here there IS no later run -- this is the only hook per sync --
+              # so a seat still tokenless when it fires stays out of the pool
+              # until someone notices. Measured on cluster-h6fnn under the
+              # per-tenant model: 7 of 10 had tokens, all 10 Jobs reported
+              # Complete, and 3 attendees were handed seats that asked them for
+              # a login they do not have.
+              ready=0
+              for i in $(seq 1 "$WAIT_POLLS"); do
+                ready=0
+                while read -r ns host; do
+                  [ -z "${host:-}" ] && continue
+                  [ -n "$(token_for "$ns")" ] && ready=$((ready + 1))
+                done < <(discover)
+                [ "$ready" -ge "$EXPECTED" ] && break
+                [ "$i" = "1" ] && echo "waiting for seats to publish tokens (want $EXPECTED)..."
+                [ $((i % 6)) = 0 ] && echo "  poll $i: $ready/$EXPECTED ready"
+                sleep 10
+              done
+
+              # ---- build the pool ------------------------------------------
+              # Schema is public_host,backend_host,enabled,namespace,token and
+              # the broker SKIPS any line with fewer than three fields or a host
+              # failing /^[a-z0-9.-]+$/ -- so a scheme is fatal. The 5th field is
+              # NOT optional in practice: the broker redirects to
+              # https://${public_host}${token_fragment}, so without it the
+              # attendee lands unauthenticated on a login prompt they have no
+              # credentials for.
+              CSV=$(mktemp); n=0; missing=""
+              while read -r ns host; do
+                [ -z "${host:-}" ] && continue
+                tok=$(token_for "$ns")
+                [ -z "${tok:-}" ] && missing="$missing $ns"
+                printf '%s,%s,true,%s,%s\n' "$host" "$host" "$ns" "$tok" >> "$CSV"
+                n=$((n+1))
+              done < <(discover)
+
+              if [ "$n" -eq 0 ]; then
+                echo "ERROR: found no seat routes in any namespace." >&2
+                echo "Registering an empty pool would take every seat off the" >&2
+                echo "dashboard, so stopping instead." >&2
+                exit 1
+              fi
+              echo "registering $n route(s) of $EXPECTED expected"
+              if [ -n "$missing" ]; then
+                echo "WARNING: no #token for:$missing" >&2
+                echo "  Those seats are in the pool and will ask the attendee" >&2
+                echo "  for a login. Re-sync this Application once they settle." >&2
+              fi
+
+              # ---- durable record, for after a broker restart ---------------
+              oc create configmap broker-routes -n "$BROKER_NS" \
+                --from-file=routes.csv="$CSV" \
+                --dry-run=client -o yaml | oc apply -f - >/dev/null 2>&1 \
+                || echo "WARNING: could not record routes.csv in a ConfigMap" >&2
+
+              POD=$(oc get pods -n "$BROKER_NS" -l app=session-broker \
+                      -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+              [ -z "${POD:-}" ] && { echo "ERROR: no running broker pod" >&2; exit 1; }
+
+              if ! oc cp "$CSV" "${BROKER_NS}/${POD}:/var/lib/route-lb/routes.csv" 2>/dev/null; then
+                echo "ERROR: could not copy routes.csv into $POD" >&2
+                exit 1
+              fi
+
+              # ---- reload, NOT reset ---------------------------------------
+              # /admin is blocked from outside by an X-Forwarded-For check, so
+              # this has to run from inside the pod. node, not curl: the image
+              # is node-only.
+              OUT=$(oc exec "$POD" -n "$BROKER_NS" -- node -e \
+                'fetch("http://localhost:3000/admin/reload",{method:"POST"}).then(r=>r.text()).then(console.log)' \
+                2>/dev/null || true)
+              if [ -z "${OUT:-}" ]; then
+                echo "WARNING: reload returned nothing. routes.csv is in place," >&2
+                echo "so the broker picks it up on its next restart." >&2
+                exit 0
+              fi
+              echo "broker reloaded: $OUT"
+          resources:
+            requests: {cpu: 20m, memory: 96Mi}
+            limits: {cpu: "1", memory: 512Mi}

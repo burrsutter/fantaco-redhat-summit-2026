@@ -1,0 +1,1261 @@
+{{/*
+Platform Applications, in sync-wave order.
+
+The waves encode QUICKSTART Section A's ordering, and the ordering is not
+cosmetic: several of these steps fail confusingly rather than loudly when
+run early. In particular the DataScienceCluster needs the RHOAI CRDs, and
+the MaaS chain needs both the MaaS CRDs and Connectivity Link.
+*/}}
+
+{{- $wave := dict
+  "clusterPrereqs" "-30"
+  "rhoai"          "-20"
+  "odfMcg"         "-20"
+  "clawOperator"   "-15"
+  "maas"           "-10"
+  "openshell"      "-5"
+  "observability"  "0"
+  "openshellConsole" "18"
+  "mcpCatalog"     "20"
+  "broker"         "20"
+  "brokerRefresh"  "21"
+}}
+{{/*
+openshell "-5" sits AFTER maas at "-10" on purpose: a sandbox policy names the
+MaaS gateway host, so the gateway has to exist before any sandbox is
+provisioned against it. openshellConsole "18" is late, after the gateway it
+reads from.
+*/}}
+
+{{- if .Values.components.clusterPrereqs.enabled }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-cluster-prereqs
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "{{ get $wave "clusterPrereqs" }}"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ include "openclaw.repoURL" . }}
+    targetRevision: {{ include "openclaw.revision" . }}
+    path: {{ include "openclaw.basePath" . }}/components/cluster-prereqs
+    helm:
+      valuesObject:
+        seats:
+          count: {{ include "openclaw.seatCount" . }}
+          namespacePrefix: {{ .Values.seats.namespacePrefix }}
+          userPrefix: {{ .Values.seats.userPrefix }}
+        argocdTuning:
+          # Turn this OFF on an AgnosticV-ordered cluster: the same
+          # thing is better done at order time with
+          # ocp4_workload_openshift_gitops_controller_*, where
+          # ..._controller_update: true is REQUIRED or the limits are
+          # accepted and silently ignored.
+          enabled: {{ .Values.components.clusterPrereqs.tuneArgocd }}
+          namespace: {{ .Values.argocd.namespace }}
+          instanceName: {{ .Values.components.clusterPrereqs.argocdInstanceName | quote }}
+          controller:
+            memoryLimit: {{ .Values.components.clusterPrereqs.argocdControllerMemory | quote }}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: openshift-monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+{{- end }}
+
+{{- if .Values.components.rhoai.enabled }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-rhoai
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "{{ get $wave "rhoai" }}"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ include "openclaw.repoURL" . }}
+    targetRevision: {{ include "openclaw.revision" . }}
+    path: {{ include "openclaw.basePath" . }}/components/rhoai
+    helm:
+      valuesObject:
+        rhoai:
+          channel: {{ .Values.components.rhoai.channel }}
+          # Tick "RHOAI base" on the RHDP order form and the operator is
+          # already installed; installing it twice is a conflict. The
+          # DataScienceCluster is still applied either way, because the
+          # generic base does not enable aigateway, mlflowoperator,
+          # mcplifecycle, modelregistry, ogx or trustyai.
+          installOperator: {{ not .Values.bases.rhoai }}
+          observability:
+            enabled: {{ .Values.components.rhoai.observability }}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: redhat-ods-operator
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      # The DSC is applied in the same Application as the Subscription that
+      # creates its CRD. Retry until the CRD exists rather than failing.
+      - SkipDryRunOnMissingResource=true
+    # Short retries ON PURPOSE. A failed Argo sync pins itself to the
+    # revision it started on, so while it keeps retrying it will not
+    # pick up a fix you have already pushed -- the Application shows
+    # the new value in .spec and goes on applying the old manifests,
+    # and the only way out is to terminate the operation by hand. That
+    # cost several confusing cycles on sv68v. Failing fast means the
+    # next poll starts a fresh sync at current HEAD.
+    retry:
+      limit: 3
+      backoff:
+        duration: 20s
+        factor: 2
+        maxDuration: 2m
+{{- end }}
+
+{{- if .Values.components.odfMcg.enabled }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-odf-mcg
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "{{ get $wave "odfMcg" }}"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ include "openclaw.repoURL" . }}
+    targetRevision: {{ include "openclaw.revision" . }}
+    path: {{ include "openclaw.basePath" . }}/components/odf-mcg
+    helm:
+      valuesObject:
+        odf:
+          channel: {{ .Values.components.odfMcg.channel }}
+          storageClass: {{ .Values.storage.className }}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: openshift-storage
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - SkipDryRunOnMissingResource=true
+    # Short retries ON PURPOSE. A failed Argo sync pins itself to the
+    # revision it started on, so while it keeps retrying it will not
+    # pick up a fix you have already pushed -- the Application shows
+    # the new value in .spec and goes on applying the old manifests,
+    # and the only way out is to terminate the operation by hand. That
+    # cost several confusing cycles on sv68v. Failing fast means the
+    # next poll starts a fresh sync at current HEAD.
+    retry:
+      limit: 3
+      backoff:
+        duration: 20s
+        factor: 2
+        maxDuration: 2m
+{{- end }}
+
+{{/*
+NOT RENDERED FOR A SANDBOXED FLEET, which is now the default.
+The only thing this Application exists to provide is the Claw CRD and the
+controller that reconciles it, and a sandboxed seat creates no Claw CR at
+all -- `helm template` with seats.sandboxed=true emits zero of them. Running
+the operator anyway costs two pods and a CRD that nothing reads, and leaves
+the next reader unsure which path the cluster is actually on.
+Gated on the SAME value the seats read, not on a second flag, so the two
+cannot disagree. Set seats.sandboxed=false to get the operator path back.
+*/}}
+{{- if and .Values.components.clawOperator.enabled (not .Values.seats.sandboxed) }}
+---
+# claw-operator, in TWO Applications, because config/default does not
+# include the CRDs: `#- ../crd` is commented out in its kustomization,
+# and `make dev-deploy` applies them separately via `make install`.
+# Pointing Argo at config/default alone deploys a running operator and
+# no Claw CRD, so every seat fails with "resource mapping not found".
+# Verified on sv68v 2026-11-19 — that is exactly what happened.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-claw-operator-crds
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "{{ get $wave "clawOperator" }}"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ .Values.components.clawOperator.repoUrl }}
+    targetRevision: {{ .Values.components.clawOperator.revision }}
+    path: config/crd
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: claw-operator
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      # CRDs exceed the annotation size limit for client-side apply.
+      - ServerSideApply=true
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-claw-operator
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    # After the CRDs.
+    argocd.argoproj.io/sync-wave: "{{ add (get $wave "clawOperator" | int) 1 }}"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ .Values.components.clawOperator.repoUrl }}
+    targetRevision: {{ .Values.components.clawOperator.revision }}
+    path: {{ .Values.components.clawOperator.path }}
+    kustomize:
+      # Mirrors generate-deploy-overlay in the operator's Makefile.
+      # The manifests ship placeholders -- image: controller:latest and
+      # PROXY_IMAGE: claw-proxy:latest -- which are unpullable as-is.
+      images:
+        - {{ printf "controller=%s/claw-operator:%s" .Values.images.clawOperatorRegistry .Values.images.clawOperatorTag }}
+      patches:
+        # PROXY_IMAGE is an env var, not an image field, so the images
+        # transformer above cannot reach it. Patch it the same way
+        # `make dev-deploy` does.
+        - target:
+            kind: Deployment
+          patch: |-
+            apiVersion: apps/v1
+            kind: Deployment
+            metadata:
+              name: controller-manager
+            spec:
+              template:
+                spec:
+                  containers:
+                  - name: manager
+                    imagePullPolicy: Always
+                    env:
+                    - name: PROXY_IMAGE
+                      value: {{ printf "%s/claw-proxy:%s" .Values.images.clawOperatorRegistry .Values.images.clawOperatorTag | quote }}
+                    resources:
+                      limits:
+                        memory: 512Mi
+                      requests:
+                        memory: 128Mi
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: claw-operator
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
+{{- end }}
+
+{{- if and .Values.components.maas.enabled (eq (include "openclaw.maasEnabled" .) "true") }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-maas
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "{{ get $wave "maas" }}"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ include "openclaw.repoURL" . }}
+    targetRevision: {{ include "openclaw.revision" . }}
+    path: {{ include "openclaw.basePath" . }}/components/maas
+    helm:
+      valuesObject:
+        maas:
+          upstreamApiKey: {{ include "openclaw.maasKey" . | quote }}
+          upstreamEndpoint: {{ include "openclaw.maasUpstreamEndpoint" . }}
+          model: {{ include "openclaw.maasModel" . }}
+          tokenLimit: {{ .Values.maas.tokenLimit }}
+          tokenWindow: {{ .Values.maas.tokenWindow }}
+          tenantNamespace: {{ .Values.maas.tenantNamespace }}
+          infraNamespace: {{ .Values.maas.infraNamespace }}
+          gatewayNamespace: {{ .Values.maas.gatewayNamespace }}
+          gatewayName: {{ .Values.maas.gatewayName }}
+          gatewayHost: {{ include "openclaw.maasGatewayHost" . | quote }}
+          gatewayClassName: {{ .Values.maas.gatewayClassName }}
+          gatewayServiceType: {{ .Values.maas.gatewayServiceType }}
+          createGatewayClass: {{ .Values.maas.createGatewayClass }}
+          tlsSecretName: {{ .Values.maas.tlsSecretName | quote }}
+        seats:
+          count: {{ include "openclaw.seatCount" . }}
+          namespacePrefix: {{ .Values.seats.namespacePrefix }}
+        storage:
+          className: {{ .Values.storage.className }}
+        deployer:
+          guid: {{ include "openclaw.guid" . | quote }}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ .Values.maas.tenantNamespace }}
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - SkipDryRunOnMissingResource=true
+    # Short retries ON PURPOSE. A failed Argo sync pins itself to the
+    # revision it started on, so while it keeps retrying it will not
+    # pick up a fix you have already pushed -- the Application shows
+    # the new value in .spec and goes on applying the old manifests,
+    # and the only way out is to terminate the operation by hand. That
+    # cost several confusing cycles on sv68v. Failing fast means the
+    # next poll starts a fresh sync at current HEAD.
+    retry:
+      limit: 3
+      backoff:
+        duration: 20s
+        factor: 2
+        maxDuration: 2m
+{{- end }}
+
+{{- if .Values.components.observability.enabled }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-observability
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "{{ get $wave "observability" }}"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ include "openclaw.repoURL" . }}
+    targetRevision: {{ include "openclaw.revision" . }}
+    path: {{ include "openclaw.basePath" . }}/components/observability
+    helm:
+      valuesObject:
+        observability:
+          lokiStackSize: {{ .Values.components.observability.lokiStackSize }}
+          retentionDays: {{ .Values.components.observability.retentionDays }}
+          mlflowStandalone: {{ .Values.components.observability.mlflowStandalone }}
+          mlflowRhoai: {{ .Values.components.observability.mlflowRhoai }}
+          # WIRED, AND IT WAS NOT. The component defaults this to
+          # openshift-storage.noobaa.io -- the class an AgnosticV/RHDP ODF
+          # install provides -- and nothing here forwarded it, so turning
+          # components.odfMcg on could never work: that chart creates its OWN
+          # class (openclaw-mcg-pv) against its own BucketClass, because the
+          # noobaa DEFAULT bucket class is Rejected on a pv-pool install.
+          # The OBC then sat Pending for ever, the observability sync parked
+          # waiting on it, and the LokiStack was never created -- which reads
+          # as "Loki is missing", not as "the bucket class does not exist".
+          # Measured on rosa-4brhx 2026-12-11.
+          # NESTED UNDER loki, which is where the component reads it
+          # (templates/loki.yaml). A sibling `observability.obcStorageClass`
+          # renders perfectly and is read by nothing.
+          loki:
+            obcStorageClass: {{ .Values.components.observability.obcStorageClass | default (ternary "openclaw-mcg-pv" "openshift-storage.noobaa.io" .Values.components.odfMcg.enabled) | quote }}
+            uiPlugin: {{ .Values.components.observability.loggingUiPlugin }}
+          logging:
+            enabled: {{ .Values.components.observability.logging }}
+          maasUsageMetrics:
+            enabled: {{ .Values.components.observability.maasUsageMetrics }}
+        storage:
+          className: {{ .Values.storage.className }}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: openshift-logging
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - SkipDryRunOnMissingResource=true
+    # Short retries ON PURPOSE. A failed Argo sync pins itself to the
+    # revision it started on, so while it keeps retrying it will not
+    # pick up a fix you have already pushed -- the Application shows
+    # the new value in .spec and goes on applying the old manifests,
+    # and the only way out is to terminate the operation by hand. That
+    # cost several confusing cycles on sv68v. Failing fast means the
+    # next poll starts a fresh sync at current HEAD.
+    retry:
+      limit: 3
+      backoff:
+        duration: 20s
+        factor: 2
+        maxDuration: 2m
+{{- end }}
+
+{{- if .Values.components.observability.mlflowStandalone }}
+---
+# The standalone MLflow server itself, from upstream at a pinned commit.
+#
+# Not re-expressed as a local chart on purpose: deploy-traces-mlflow.sh
+# pulls charts/mlflow out of the mlflow repo at SHA
+# 336e57fc3f17183911b28deb51a18eb1a5316346 (chart 0.1.0, appVersion
+# 3.12.0), and an Argo Application pointing at the same commit is the
+# same artefact with the pin made visible. Its PostgreSQL comes from the
+# observability chart, which is why that one syncs first.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-mlflow
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ .Values.components.observability.mlflowChartRepo }}
+    targetRevision: {{ .Values.components.observability.mlflowChartRevision }}
+    path: charts
+    helm:
+      # A RAW VALUES STRING, NOT valuesObject, and the distinction is
+      # load-bearing. The chart defaults to podSecurityContext.runAsUser
+      # 1000 / fsGroup 1000, which restricted-v2 rejects outright:
+      #   .containers[0].runAsUser: Invalid value: 1000: must be in the
+      #   ranges: [1000840000, 1000849999]
+      # The pod is never created and the Deployment sits at
+      # ProgressDeadlineExceeded. deploy-traces-mlflow.sh nulls those two
+      # keys in a values FILE, where Helm's coalesce deletes a key whose
+      # value is null. Argo's valuesObject round-trips through JSON and
+      # drops the nulls, so the chart defaults came back and the fix
+      # silently did nothing. A raw string is passed through as -f.
+      values: |
+        image:
+          repository: ghcr.io/mlflow/mlflow
+          tag: "v{{ .Values.components.observability.mlflowVersion }}-full"
+        replicaCount: 1
+        server:
+          value_options:
+            host: "0.0.0.0"
+            port: 5000
+            workers: 2
+            allowed_hosts: "*"
+        mlflow:
+          backendStoreUriFrom:
+            secretKeyRef:
+              name: mlflow-db-secret
+              key: uri
+          defaultArtifactRoot: "/mlflow/artifacts"
+        storage:
+          enabled: true
+          size: 5Gi
+          accessMode: ReadWriteOnce
+          storageClassName: ""
+        # null, not absent: OpenShift assigns the UID from the
+        # namespace range and any pinned value is rejected.
+        podSecurityContext:
+          runAsNonRoot: true
+          runAsUser: null
+          fsGroup: null
+          seccompProfile:
+            type: RuntimeDefault
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        service:
+          type: ClusterIP
+        ingress:
+          enabled: false
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: mlflow
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+{{- end }}
+
+{{- if .Values.components.mcpCatalog.enabled }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-mcp-catalog
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "{{ get $wave "mcpCatalog" }}"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ include "openclaw.repoURL" . }}
+    targetRevision: {{ include "openclaw.revision" . }}
+    path: {{ include "openclaw.basePath" . }}/components/mcp-catalog
+    helm:
+      valuesObject:
+        mcpCatalog:
+          dashboardNamespace: {{ .Values.components.mcpCatalog.dashboardNamespace }}
+          setDashboardFlags: {{ .Values.components.mcpCatalog.setDashboardFlags }}
+          exemplarNamespace: {{ printf "%s%d" .Values.seats.namespacePrefix (int .Values.components.mcpCatalog.exemplarSeat) }}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ .Values.components.mcpCatalog.dashboardNamespace }}
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+{{- end }}
+
+{{- if .Values.components.seatIdentities.enabled }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-seat-identities
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    # After the seats exist: it binds roles in their namespaces.
+    argocd.argoproj.io/sync-wave: "16"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ include "openclaw.repoURL" . }}
+    targetRevision: {{ include "openclaw.revision" . }}
+    path: {{ include "openclaw.basePath" . }}/components/seat-identities
+    helm:
+      valuesObject:
+        seats:
+          count: {{ include "openclaw.seatCount" . }}
+          namespacePrefix: {{ .Values.seats.namespacePrefix }}
+          userPrefix: {{ .Values.seats.userPrefix }}
+        identities:
+          # The SAME resolved password seat-keys will log in with.
+          # Passing the raw value here instead would let the htpasswd
+          # file and the minting login disagree whenever seats.password
+          # is set, and the symptom would be seats silently skipped for
+          # "could not log in" rather than anything pointing at a
+          # password mismatch.
+          sharedPassword: {{ include "openclaw.seatPassword" . | quote }}
+        deployer:
+          guid: {{ include "openclaw.guid" . | quote }}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: openshift-config
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+{{- end }}
+
+{{- if .Values.components.tracing.enabled }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-tracing
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    # Wave 16: after the seats exist (the egress policies live in their
+    # namespaces) and before the seats are told where to send traces.
+    argocd.argoproj.io/sync-wave: "16"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ include "openclaw.repoURL" . }}
+    targetRevision: {{ include "openclaw.revision" . }}
+    path: {{ include "openclaw.basePath" . }}/components/tracing
+    helm:
+      valuesObject:
+        tracing:
+          namespace: {{ .Values.components.tracing.namespace }}
+          collectorName: {{ .Values.components.tracing.collectorName }}
+          experimentName: {{ .Values.components.tracing.experimentName }}
+          experimentId: {{ .Values.components.tracing.experimentId | quote }}
+          seats:
+            count: {{ include "openclaw.seatCount" . }}
+            namespacePrefix: {{ .Values.seats.namespacePrefix }}
+            sandboxed: {{ and .Values.components.openshell.enabled .Values.seats.sandboxed }}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ .Values.components.tracing.namespace }}
+  # THE EXPERIMENT ID IS THE HOOK'S TO WRITE, NOT ARGO'S.
+  #
+  # The id is assigned by MLflow at creation time, so it cannot be
+  # templated -- the hook looks it up and patches it into the
+  # collector's exporter headers. But the collector is a resource this
+  # chart manages, so selfHeal reverts that patch to the templated
+  # default on the very next sync. Observed exactly that: patched to
+  # experiment 1, back to "0" one sync later.
+  #
+  # This is worse than a visible failure. MLflow answers HTTP 200 for a
+  # wrong-but-valid experiment id, so nothing errors -- the spans are
+  # accepted and filed somewhere nobody is looking, and the collector's
+  # own sent-spans counter goes up while the UI stays empty.
+  ignoreDifferences:
+    - group: opentelemetry.io
+      kind: OpenTelemetryCollector
+      name: {{ .Values.components.tracing.collectorName }}
+      namespace: {{ .Values.components.tracing.namespace }}
+      jsonPointers:
+        # ~1 is an escaped "/" -- the exporter is literally named
+        # "otlphttp/mlflow", and an unescaped slash would silently
+        # point at a path that does not exist, ignoring nothing.
+        - /spec/config/exporters/otlphttp~1mlflow/headers/x-mlflow-experiment-id
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - SkipDryRunOnMissingResource=true
+      # WITHOUT THIS, ignoreDifferences ABOVE DOES NOTHING HERE.
+      # ignoreDifferences only suppresses the DIFF: it stops the
+      # Application reading OutOfSync, but a sync triggered by
+      # anything else in the chart still re-applies every manifest,
+      # including the collector, putting the templated default back.
+      # RespectIgnoreDifferences makes the sync itself leave the
+      # ignored field alone.
+      - RespectIgnoreDifferences=true
+{{- end }}
+
+{{- if .Values.components.seatKeys.enabled }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-seat-keys
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    # After the seats and after seat-identities, whose shared password
+    # this needs in order to mint as each seat.
+    argocd.argoproj.io/sync-wave: "17"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ include "openclaw.repoURL" . }}
+    targetRevision: {{ include "openclaw.revision" . }}
+    path: {{ include "openclaw.basePath" . }}/components/seat-keys
+    helm:
+      valuesObject:
+        seats:
+          count: {{ include "openclaw.seatCount" . }}
+          namespacePrefix: {{ .Values.seats.namespacePrefix }}
+          userPrefix: {{ .Values.seats.userPrefix }}
+        maas:
+          gatewayHost: {{ include "openclaw.maasGatewayHost" . | quote }}
+          model: {{ include "openclaw.maasModel" . | quote }}
+          tenantNamespace: {{ .Values.maas.tenantNamespace }}
+        keys:
+          # asSeat needs a PASSWORD, not a particular identity
+          # provider. Whether the seats come from htpasswd or from
+          # RHDP's Keycloak users is irrelevant here -- all that
+          # matters is that the chart can log in as them.
+          asSeat: {{ and .Values.components.seatKeys.asSeat (ne (include "openclaw.seatPassword" .) "") }}
+          seatPassword: {{ include "openclaw.seatPassword" . | quote }}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ .Values.maas.tenantNamespace }}
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+{{- end }}
+
+{{/*
+NOT RENDERED FOR A SANDBOXED FLEET, and that is a guard rather than a
+preference. Every hook in this Application execs into the operator claw's
+gateway pod; a sandboxed seat has no such pod, so the hooks would retry
+against nothing and leave field-content-seat-runtime Degraded on a fleet
+that is working. components/openshell-tenant seeds the same skills and
+templates into the sandbox instead.
+*/}}
+{{- if and .Values.components.seatRuntime.enabled (not (and .Values.components.openshell.enabled .Values.seats.sandboxed)) }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-seat-runtime
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    # After the seats exist and their keys are minted -- the gateway
+    # has to be running before anything can exec into it.
+    argocd.argoproj.io/sync-wave: "18"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ include "openclaw.repoURL" . }}
+    targetRevision: {{ include "openclaw.revision" . }}
+    path: {{ include "openclaw.basePath" . }}/components/seat-runtime
+    helm:
+      valuesObject:
+        seats:
+          count: {{ include "openclaw.seatCount" . }}
+          namespacePrefix: {{ .Values.seats.namespacePrefix }}
+        heartbeat:
+          muzzle: {{ .Values.components.seatRuntime.muzzleHeartbeat }}
+        skills:
+          inject: {{ .Values.components.seatRuntime.injectSkills }}
+          repoUrl: {{ include "openclaw.repoURL" . | trimSuffix ".git" | quote }}
+          revision: {{ include "openclaw.revision" . | quote }}
+          names: {{ .Values.components.seatRuntime.skillNames | toJson }}
+          templatesPath: {{ .Values.components.seatRuntime.templatesPath | quote }}
+          skillsPath: {{ .Values.components.seatRuntime.skillsPath | quote }}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ printf "%s1" .Values.seats.namespacePrefix }}
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+{{- end }}
+
+{{- if .Values.components.brokerBuild.enabled }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-broker-build
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    # Wave 19: late, because the image is only needed at the end and a
+    # buildah run competes with 30 seats coming up.
+    argocd.argoproj.io/sync-wave: "19"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ include "openclaw.repoURL" . }}
+    targetRevision: {{ include "openclaw.revision" . }}
+    path: {{ include "openclaw.basePath" . }}/components/broker-build
+    helm:
+      valuesObject:
+        build:
+          namespace: {{ .Values.components.brokerBuild.namespace }}
+          createStatusKey: {{ .Values.components.brokerBuild.createStatusKey }}
+          installOperator: {{ .Values.components.brokerBuild.installOperator }}
+          # UNDER build:, NOT deployer:. The chart reads
+          # .Values.build.repoUrl / .Values.build.revision; passing
+          # them under deployer: left both at the chart defaults, so
+          # the Tekton fetch pulled refs/heads/MAIN instead of the
+          # branch Argo is syncing. The archive downloaded fine and
+          # the build then failed with "cd: .../broker-pg: No such
+          # file or directory", because that path only exists on the
+          # feature branch -- an error that points at the context
+          # path, not at the revision that is actually wrong.
+          repoUrl: {{ include "openclaw.repoURL" . | trimSuffix ".git" | trimSuffix "/" | quote }}
+          revision: {{ include "openclaw.revision" . | quote }}
+        deployer:
+          guid: {{ include "openclaw.guid" . | quote }}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ .Values.components.brokerBuild.namespace }}
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - SkipDryRunOnMissingResource=true
+{{- end }}
+
+{{- if .Values.components.broker.enabled }}
+---
+# CloudNativePG on its OWN Application, one wave earlier.
+#
+# It used to be synced with the rest of broker-pg/openshift, and that
+# deadlocks: the Cluster CR for broker-db needs the CRD this operator
+# installs, so Argo fails DISCOVERY for the whole Application --
+#   failed to discover server resources for group version
+#   postgresql.cnpg.io/v1
+# -- and nothing is applied, including the Subscription that would have
+# created the CRD, and including the broker Deployment which does not
+# depend on it at all. SkipDryRunOnMissingResource does not help,
+# because the failure is whole-Application discovery rather than a
+# per-resource dry run. Splitting the operator out is the fix.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-broker-db-operator
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "19"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ include "openclaw.repoURL" . }}
+    targetRevision: {{ include "openclaw.revision" . }}
+    path: clawoperator-openclaw/broker-pg/openshift
+    directory:
+      recurse: false
+      include: "{cloudnativepg-operator.yaml}"
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: session-broker
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+---
+# Plain-manifest Application: the broker manifests already exist as YAML
+# under broker-pg/openshift and are not worth re-expressing as a chart.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-broker
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    # Wave 20: AFTER broker-build. The image does not exist until
+    # that Pipeline has run, so deploying earlier guarantees an
+    # ImagePullBackOff until it does.
+    argocd.argoproj.io/sync-wave: "20"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ include "openclaw.repoURL" . }}
+    targetRevision: {{ include "openclaw.revision" . }}
+    path: clawoperator-openclaw/broker-pg/openshift
+    directory:
+      recurse: false
+      # The operator is a separate Application a wave earlier, so its
+      # CRD exists before the Cluster CR here is evaluated.
+      include: "{broker-db.yaml,broker.yaml}"
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: session-broker
+  syncPolicy:
+    automated:
+      prune: false
+      # selfHeal off: update-broker-ocp.sh edits the Deployment at
+      # runtime to inject routes, and selfHeal would fight it.
+      selfHeal: false
+    syncOptions:
+      - CreateNamespace=true
+      # The Cluster CR here needs the CloudNativePG CRD, and the
+      # Subscription that installs it is in the SAME manifest set. Without
+      # this, discovery fails before anything is applied:
+      #   failed to discover server resources for group version
+      #   postgresql.cnpg.io/v1: the server could not find the requested resource
+      # and the whole Application stays Missing -- including the broker
+      # Deployment, which has no such dependency.
+      - SkipDryRunOnMissingResource=true
+    retry:
+      # Enough attempts to outlast an OLM install, which is the only
+      # reason the first pass fails.
+      limit: 10
+      backoff:
+        duration: 20s
+        factor: 2
+        maxDuration: 3m
+{{- end }}
+
+{{- if .Values.components.openshell.enabled }}
+---
+# OpenShell platform prerequisites, in TWO Applications like claw-operator,
+# and for a related reason: the gateway chart's own resources reference the
+# Sandbox CRD, and the CRD comes from an operator Subscription. Splitting
+# them means the prerequisites (operator, the CRD wait, the JWT signing key,
+# the SCC binding) complete before the gateway chart is rendered at all.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-openshell-prereqs
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "{{ get $wave "openshell" }}"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ include "openclaw.repoURL" . }}
+    targetRevision: {{ include "openclaw.revision" . }}
+    path: {{ include "openclaw.basePath" . }}/components/openshell
+    helm:
+      valuesObject:
+        openshell:
+          namespace: {{ .Values.components.openshell.namespace | default "openshell" }}
+        operator:
+          enabled: true
+          channel: {{ .Values.components.openshell.channel }}
+        # Forwarded, because the component reads toolsPod.enabled while the
+        # platform knob is a plain bool. Without this line the knob renders
+        # identically in both states -- ADR A9, a value pinned in two files
+        # and wired in neither.
+        toolsPod:
+          enabled: {{ .Values.components.openshell.toolsPod }}
+        # The MINTING side of the credential-storage key. The CONSUMING side is
+        # server.credentialStorage.existingSecret in the gateway Application
+        # below, and both read this one knob so they cannot drift.
+        credentialStorage:
+          secretName: {{ .Values.components.openshell.credentialKekSecret | quote }}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ .Values.components.openshell.namespace | default "openshell" }}
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      # The NetworkPolicy and the SCC RoleBinding are applied before the
+      # Sandbox CRD exists on a first install.
+      - SkipDryRunOnMissingResource=true
+    retry:
+      limit: 3
+      backoff:
+        duration: 20s
+        factor: 2
+---
+# The gateway itself: upstream's chart, from git by tag.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-openshell
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    # After the prerequisites.
+    argocd.argoproj.io/sync-wave: "{{ add (get $wave "openshell" | int) 1 }}"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ .Values.components.openshell.gatewayRepoUrl }}
+    targetRevision: {{ .Values.components.openshell.gatewayRevision }}
+    path: {{ .Values.components.openshell.gatewayPath }}
+    helm:
+      releaseName: openshell
+      # A RAW VALUES STRING, NOT valuesObject, for the SAME reason the mlflow
+      # Application above uses one -- and this chart needs it even more.
+      #
+      # ARGO'S valuesObject ROUND-TRIPS THROUGH JSON AND DROPS NULLS. This
+      # chart defaults to podSecurityContext.fsGroup 1000 and
+      # securityContext.runAsUser 1000 (read at v0.1.9), both of which
+      # restricted-v2 rejects outright:
+      #   .containers[0].runAsUser: Invalid value: 1000: must be in the
+      #   ranges: [1000840000, 1000849999]
+      # Nulling them in valuesObject renders a manifest with the nulls
+      # stripped, the chart defaults come back, and the gateway StatefulSet
+      # sits at ProgressDeadlineExceeded behind a GREEN Application. In a
+      # values file, Helm's coalesce deletes a key whose value is null, and a
+      # raw string is passed through as -f.
+      #
+      # Nulling runAsUser alone keeps the rest of the chart's securityContext
+      # -- runAsNonRoot, dropped capabilities, seccompProfile -- because
+      # coalesce merges the maps rather than replacing them.
+      values: |
+        # THE CHART IN GIT HAS appVersion "0.0.0", so every OpenShell image
+        # tag defaults to 0.0.0 and NONE of them exist. Upstream stamps the
+        # real appVersion when it packages the chart for release; the git tree
+        # at a release tag still carries the placeholder. Measured on
+        # cluster-dm7hf 2026-12-02: the gateway pod went straight to
+        # ErrImagePull with
+        #   reading manifest 0.0.0 in ghcr.io/nvidia/openshell/gateway:
+        #   manifest unknown
+        #
+        # global.image.tag covers all THREE images at once -- gateway,
+        # sandboxRuntime and supervisor -- and the last two matter even more
+        # than the first: they are pulled when a SANDBOX is created, so
+        # leaving them at 0.0.0 gives a healthy gateway whose every sandbox
+        # fails to start.
+        #
+        # Derived from gatewayRevision by dropping the leading "v" so the
+        # chart and the images cannot drift apart.
+        global:
+          image:
+            tag: {{ .Values.components.openshell.gatewayRevision | trimPrefix "v" | quote }}
+        # Upstream's agent-sandbox-preflight.yaml gates on
+        # `.Capabilities.APIVersions.Has` with a hard `fail`. Argo renders
+        # Helm CLIENT-SIDE, where Capabilities cannot see a cluster CRD, so
+        # with this ON the Application never renders at all. Not optional.
+        agentSandbox:
+          preflight:
+            enabled: false
+        # Wants root and a hostPath, which restricted-v2 refuses. TLS is off
+        # anyway -- see server.disableTls.
+        pkiInitJob:
+          enabled: false
+        certManager:
+          enabled: false
+        podSecurityContext:
+          fsGroup: null
+        securityContext:
+          runAsUser: null
+        server:
+          # Plaintext gRPC inside the cluster. The gateway has NO Route, is
+          # fenced by a NetworkPolicy, and never leaves the cluster.
+          disableTls: true
+          # THE FALLBACK NAMESPACE, and with workspaceMode "shared" it is the
+          # only one -- which is why every tenant's sandboxes land here. See
+          # cluster/values.yaml and ADR A10.
+          sandboxNamespace: {{ .Values.components.openshell.namespace | default "openshell" }}
+          drivers:
+            kubernetes:
+              # WHERE A TENANT'S SANDBOXES ACTUALLY RUN. "shared" puts all of
+              # them in sandboxNamespace above; "operator" maps each workspace
+              # onto a namespace that ALREADY exists and is on the allowlist
+              # below, which for this demo is the tenant's own namespace, so
+              # the seat's ResourceQuota and NetworkPolicies cover its claw
+              # again. "managed" is the third option and this repo does not use
+              # it: it would mint `openshell-<gateway>-<workspace>`, a THIRD
+              # namespace per seat that no seat chart owns.
+              #
+              # THE CHART MOVES THE RBAC FOR US, so do not hand-write any.
+              # templates/role.yaml is gated `eq workspaceMode "shared"` and
+              # templates/clusterrole.yaml adds the sandbox rules under
+              # `ne workspaceMode "shared"` -- read at v0.1.9. Switching the
+              # mode therefore deletes the namespaced Role and widens the
+              # ClusterRole in one sync.
+              #
+              # WHAT IT DOES NOT MOVE is the per-namespace prerequisites, which
+              # in "shared" mode this chart creates in sandboxNamespace via
+              # workspaceResources. Operator mode needs them in EVERY allowed
+              # namespace instead, which is what
+              # components/openshell-tenant/templates/workspace-prereqs.yaml
+              # renders per tenant.
+              workspaceMode: {{ .Values.components.openshell.workspaceMode | default "shared" | quote }}
+              {{- if eq (.Values.components.openshell.workspaceMode | default "shared") "operator" }}
+              # A LABEL SELECTOR, NOT A LIST, so no tenant has to be enumerated
+              # here and a new seat is allowed the moment its namespace exists.
+              # At least one of this and operatorNamespaceFile must be set when
+              # the mode is "operator", or the driver has no allowlist at all.
+              operatorNamespaceLabel: {{ .Values.components.openshell.operatorNamespaceLabel | quote }}
+              {{- end }}
+          auth:
+            # UNAUTHENTICATED, DELIBERATELY, and it is the one decision here
+            # that looks wrong on paper.
+            #
+            # `openshell gateway login` is a BROWSER DEVICE FLOW. No Argo hook
+            # can complete it, so an OIDC-enforcing gateway cannot be
+            # provisioned by GitOps at all -- the tenant hook would have
+            # nothing to authenticate with. The reference demo made the same
+            # choice for the same reason. What stands in for authentication is
+            # the NetworkPolicy in components/openshell plus the absence of a
+            # Route: nothing outside the cluster can reach it.
+            allowUnauthenticatedUsers: true
+          sandboxJwt:
+            # Minted by the create-if-absent hook in components/openshell.
+            # Upstream's certgen.yaml is gated on pkiInitJob or certManager,
+            # both off above -- so without that hook NOTHING creates this
+            # Secret and the gateway pod never starts.
+            signingSecretName: openshell-jwt-keys
+{{- with .Values.components.openshell.credentialKekSecret }}
+          credentialStorage:
+            # THE CHART CANNOT KEEP THIS KEY STABLE UNDER ARGO, AND SILENTLY
+            # DOES NOT. Its own template mints `randBytes 32` and reuses an
+            # existing value only via `lookup`, which is empty when Helm runs
+            # client-side -- so every sync writes a NEW key-encryption key, the
+            # gateway rolls Healthy, and the credential store it already wrote
+            # becomes undecryptable. The symptom arrives later and elsewhere:
+            # every `sandbox start` failing with "default credential storage
+            # object was encrypted with a different key-encryption key", in the
+            # CLI and in the Console, behind a green Application. Measured on
+            # cluster-dm7hf 2026-12-03 -- four sandboxes Ready for 5 hours,
+            # unstartable after a no-op sync.
+            #
+            # Setting existingSecret suppresses that template and points the
+            # StatefulSet at the Secret the create-if-absent hook in
+            # components/openshell mints once. _helpers.tpl:318 calls this the
+            # path "for GitOps / helm-template workflows" -- upstream knows.
+            existingSecret: {{ . | quote }}
+{{- end }}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ .Values.components.openshell.namespace | default "openshell" }}
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - SkipDryRunOnMissingResource=true
+    retry:
+      limit: 3
+      backoff:
+        duration: 20s
+        factor: 2
+{{- end }}
+
+{{- if and .Values.components.openshell.enabled .Values.components.openshellConsole.enabled }}
+---
+# The central dashboard.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-openshell-console
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "{{ get $wave "openshellConsole" }}"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ include "openclaw.repoURL" . }}
+    targetRevision: {{ include "openclaw.revision" . }}
+    path: {{ include "openclaw.basePath" . }}/components/openshell-console
+    helm:
+      valuesObject:
+        openshell:
+          namespace: {{ .Values.components.openshell.namespace | default "openshell" }}
+        console:
+          image: {{ .Values.components.openshellConsole.image }}
+        route:
+          # GUARDED, the same way openclaw.maasGatewayHost guards it.
+          # deployer.domain is empty in values.yaml until RHDP fills it in from
+          # openshift_cluster_ingress_domain, and the console chart treats any
+          # NON-EMPTY host as authoritative. Interpolating an empty domain
+          # yields "openshell-console." -- not a valid hostname, but not empty
+          # either, so the chart's `with` emits it and the Route never serves.
+          # Empty hands the host to the router, which route.yaml documents as
+          # the safe default here (oauth-proxy learns its callback from the
+          # ServiceAccount annotation, not from a URL).
+          host: {{ with .Values.deployer.domain }}{{ printf "openshell-console.%s" . | quote }}{{ else }}""{{ end }}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ .Values.components.openshell.namespace | default "openshell" }}
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+    retry:
+      limit: 3
+      backoff:
+        duration: 20s
+        factor: 2
+{{- end }}
+
+{{- if and .Values.components.broker.enabled .Values.components.brokerRefresh.enabled }}
+---
+{{/*
+Fill the broker's pool. LAST, after the seats and their sandboxes exist.
+
+This was the final imperative step in the install -- update-broker-ocp.sh,
+run by hand -- and a cluster that came up perfectly had an empty dashboard
+until someone remembered to run it. See components/broker-refresh for why
+one hook does the whole fleet rather than one per seat.
+*/}}
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ .Release.Name }}-broker-refresh
+  namespace: {{ .Values.argocd.namespace }}
+  labels:
+    {{- include "openclaw.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "{{ get $wave "brokerRefresh" }}"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: {{ .Values.argocd.project }}
+  source:
+    repoURL: {{ include "openclaw.repoURL" . }}
+    targetRevision: {{ include "openclaw.revision" . }}
+    path: {{ include "openclaw.basePath" . }}/components/broker-refresh
+    helm:
+      valuesObject:
+        broker:
+          namespace: {{ .Values.components.brokerBuild.namespace | quote }}
+          waitPolls: {{ .Values.components.brokerRefresh.waitPolls }}
+        seats:
+          # So the hook can tell "still settling" from "this is all there is".
+          count: {{ include "openclaw.seatCount" . }}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ .Values.components.brokerBuild.namespace }}
+  syncPolicy:
+    automated:
+      # prune: false -- the pool is runtime state living inside the broker
+      # pod, not something this Application owns.
+      prune: false
+      selfHeal: true
+    retry:
+      limit: 3
+      backoff:
+        duration: 20s
+        factor: 2
+{{- end }}

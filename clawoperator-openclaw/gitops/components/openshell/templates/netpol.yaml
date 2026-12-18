@@ -1,0 +1,84 @@
+{{- if .Values.networkPolicy.enabled }}
+---
+# Ingress fence around an unauthenticated gateway.
+#
+# The gateway runs with server.auth.allowUnauthenticatedUsers=true, because
+# `openshell gateway login` is a browser device flow that no Argo hook can
+# drive. That means anything able to open a TCP connection to port 8080 can
+# create a sandbox, exec a command inside one, or hot-swap a policy. Nothing
+# publishes a Route, so it is unreachable from outside the cluster -- but by
+# default every pod on the cluster can still reach a ClusterIP Service.
+#
+# Two sources, both required:
+#   podSelector: {}   every pod in this namespace -- the console, the tools pod,
+#                     and the sandbox supervisors calling back into the gateway.
+#   namespaceSelector the per-tenant provisioning hooks, which run in the TENANT
+#                     namespace. Same-namespace ingress is not enough for them.
+#                     Tenant namespaces carry this label from
+#                     components/seat/templates/namespace.yaml -- which is gated
+#                     on seat.labelAsAiProject. With that off, a tenant's hook
+#                     cannot reach the gateway and reports it plainly.
+#
+# Two ports, both needed: 8080 is the gRPC/HTTP API, 9090 is Prometheus metrics.
+#
+# EGRESS IS DELIBERATELY NOT RESTRICTED. The gateway must reach the API server to
+# create Sandbox objects, and what constrains where AGENT traffic may go is the
+# sandbox policy enforced by the supervisor at L7 -- that is the control this
+# add-on is about, and it does not live in a NetworkPolicy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openshell-gateway-allow-platform-and-tenants
+  namespace: {{ .Values.openshell.namespace }}
+  labels:
+    {{- include "openshell.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openshell
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              {{ .Values.networkPolicy.tenantNamespaceLabelKey }}: {{ .Values.networkPolicy.tenantNamespaceLabelValue | quote }}
+        {{/*
+        THE THIRD SOURCE, AND MANAGED WORKSPACE MODE DOES NOT WORK WITHOUT IT.
+
+        In workspaceMode "managed" the Kubernetes driver creates one namespace
+        per workspace and puts the sandbox pod AND its supervisor there. The
+        supervisor is what dials the gateway, and a driver-created namespace
+        carries only OpenShell's own labels:
+          openshell.ai/managed-by=openshell
+          openshell.ai/gateway-id=<gateway_id>
+          openshell.ai/sandbox-workspace=<workspace>
+        It does NOT carry the demo label above, which is applied by
+        components/seat/templates/namespace.yaml to TENANT namespaces only. So
+        without this selector the fence blocks the supervisor and the sandbox
+        never comes up.
+
+        MEASURED, because the symptom points at the wrong layer: the supervisor
+        pod goes Failed with exit 1, and the sandbox pod -- which is Running and
+        looks fine -- logs
+          WARN openshell_sandbox::boundary_server::linux: Runtime-initiated
+          control cannot reach the supervisor; retrying
+        every 35 seconds. Nothing in that message mentions the gateway, the
+        namespace or a NetworkPolicy. Reproduced on cluster-z5spv 2026-12-09.
+
+        Scoped to managed-by rather than a bare namespaceSelector so only
+        namespaces this gateway created can reach it, and the selector is inert
+        in "shared" mode where no such namespace exists.
+        */}}
+        - namespaceSelector:
+            matchLabels:
+              {{ .Values.networkPolicy.managedNamespaceLabelKey }}: {{ .Values.networkPolicy.managedNamespaceLabelValue | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.openshell.gatewayPort }}
+        - protocol: TCP
+          port: {{ .Values.openshell.metricsPort }}
+{{- end }}

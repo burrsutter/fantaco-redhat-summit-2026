@@ -1,0 +1,44 @@
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openshell-console
+  namespace: {{ .Values.openshell.namespace }}
+  labels:
+    {{- include "console.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    # HOW OpenShift LEARNS THE CALLBACK URL. oauth-proxy with
+    # --openshift-service-account authenticates as this ServiceAccount, and the
+    # cluster's OAuth server will only redirect to a URI this annotation
+    # declares. Without it sign-in fails at the OAuth server with an invalid
+    # redirect_uri, before the Console is ever reached -- and naming the Route
+    # rather than a literal URL means the host the router assigns is picked up
+    # automatically.
+    serviceaccounts.openshift.io/oauth-redirectreference.primary: >-
+      {"kind":"OAuthRedirectReference","apiVersion":"v1","reference":{"kind":"Route","name":"openshell-console"}}
+---
+{{/*
+CLUSTER-SCOPED AND THEREFORE SINGLETON-NAMED, which is safe HERE and would not
+be in the tenant chart: this component is deployed once per cluster by the
+cluster chart, so there is no second copy to fight over the subject list.
+*/}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: openshell-console-auth-delegator
+  labels:
+    {{- include "console.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+# TokenReview and SubjectAccessReview. oauth-proxy needs both: the first to
+# validate the viewer's token, the second to answer --openshift-sar. Without
+# this binding every sign-in ends in a 500 from the proxy rather than a denial.
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: openshell-console
+    namespace: {{ .Values.openshell.namespace }}

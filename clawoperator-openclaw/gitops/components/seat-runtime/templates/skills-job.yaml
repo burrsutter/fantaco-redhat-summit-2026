@@ -1,0 +1,295 @@
+{{/*
+JOB NAME CARRIES A CHECKSUM OF ITS INPUTS, and that is not cosmetic.
+
+Kubernetes Jobs are immutable. Change a value and Helm renders a new
+Job spec, but the object already on the cluster is NOT replaced -- Argo
+only deletes it when the hook next fires, which is not guaranteed to
+happen before the stale Job is seen as Complete. On s4p7f this is
+exactly what went wrong at 30 seats: the Application correctly carried
+seats.count 30 while the running Job still had SEAT_COUNT=1. It wrote
+one identity, reported Complete, and every login for seats 2-30 then
+failed -- with nothing anywhere saying the Job was out of date.
+
+A checksum in the NAME means a changed input is a different object, so
+it cannot be silently reused.
+*/}}
+{{- if .Values.skills.inject }}
+{{/*
+Seed the enterprise skills and workspace templates into every seat.
+
+WHERE THE CONTENT COMES FROM, and why not from the chart. The files
+live in workspace-templates/ and claw_skills/ at the repository root,
+outside this chart directory, so Helm cannot read them. The three
+options were: copy them into the chart (24K of markdown duplicated,
+and this repo's own rule is that a thing recorded in two places is
+worse than one, because the copies drift); a git-clone initContainer
+(a whole binary for one tarball); or fetch the repo archive at the
+revision Argo is already using. The third keeps one canonical copy and
+inherits the branch automatically.
+
+WHY IT VERIFIES RATHER THAN TRUSTING. Copying into a running pod lands
+unreliably at fleet scale: ~2.5% of seats silently miss the skill, and
+on 2026-11-10 the presenter's own seat was one of them, found live on
+stage when /quote was missing. `oc cp` has been seen to report success
+while leaving the file absent. So every seat is checked by listing the
+LIVE main/ tree afterwards, and misses are retried.
+
+Presence in workspace/ proves nothing on its own -- the agent reads
+main/. Both trees are written, and only main/ is counted.
+
+UNVERIFIED AS OF WRITING: this has not run against a cluster. The
+pieces it reuses are proven (exec/cp from the heartbeat hook, counting
+and retry from seat-keys), but the archive fetch and the AGENTS.md
+append are new. Expect to debug the first run.
+*/}}
+{{/*
+refs/heads/ is REQUIRED, not optional tidiness. A branch name
+containing a slash -- feat/gitops-openclaw-demo -- makes
+/archive/<branch>.tar.gz ambiguous, and GitHub serves something that
+is not the archive. The symptom is not a 404: tar succeeds and the
+content is simply absent, so the job reports
+"workspace-templates missing from the archive".
+*/}}
+{{- $repoArchive := printf "%s/archive/refs/heads/%s.tar.gz" (trimSuffix ".git" .Values.skills.repoUrl) .Values.skills.revision }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: seat-skills
+  namespace: {{ .Values.seats.namespacePrefix }}1
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "0"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: seat-skills
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "0"
+rules:
+  # namespaces included deliberately: the script's first guard is
+  # `oc get namespace`, and a denied guard is indistinguishable from an
+  # absent namespace -- which made the heartbeat hook report success
+  # having skipped every seat.
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: seat-skills
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "0"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: seat-skills
+subjects:
+  - kind: ServiceAccount
+    name: seat-skills
+    namespace: {{ .Values.seats.namespacePrefix }}1
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: seat-skills-{{ printf "%v|%v|%v|%v" .Chart.Version .Values.seats.count .Values.skills.revision (join "," .Values.skills.names) | sha256sum | trunc 8 }}
+  namespace: {{ .Values.seats.namespacePrefix }}1
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      serviceAccountName: seat-skills
+      restartPolicy: Never
+      volumes:
+        - name: content
+          emptyDir: {}
+      initContainers:
+        # Fetch the repo archive at the revision Argo is syncing, so the
+        # skills always match the chart that deployed them.
+        - name: fetch
+          image: image-registry.openshift-image-registry.svc:5000/openshift/cli:latest
+          volumeMounts:
+            - name: content
+              mountPath: /content
+          env:
+            - name: TEMPLATES_PATH
+              value: {{ .Values.skills.templatesPath | quote }}
+            - name: SKILLS_PATH
+              value: {{ .Values.skills.skillsPath | quote }}
+            - name: WAIT_POLLS
+              value: {{ .Values.paths.gatewayWaitPolls | quote }}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -uo pipefail
+              echo "fetching {{ $repoArchive }}"
+              # The archive is ~81MB -- the repo carries a large
+              # fantaco-product-main/ tree this does not need. A flat
+              # --max-time needs a sustained ~700KB/s just to avoid
+              # tripping, and when it trips the message is the useless
+              # "could not fetch". Judge a stall instead: give up only
+              # if throughput stays under 10KB/s for a minute.
+              if ! curl -sSL --connect-timeout 20 --max-time 900 \
+                     --speed-time 60 --speed-limit 10240 \
+                   -o /tmp/repo.tgz "{{ $repoArchive }}"; then
+                echo "ERROR: could not fetch the repo archive." >&2
+                echo "The seat content lives at the repo root, not in the chart;" >&2
+                echo "this needs egress to the git host, or a private repo token." >&2
+                exit 1
+              fi
+              tar xzf /tmp/repo.tgz -C /content --strip-components=1 || exit 1
+              # The two are NOT both at the repo root, which is what the
+              # first version assumed: claw_skills/ is, workspace-templates/
+              # lives under clawoperator-openclaw/. Both paths are values
+              # so neither is guessed.
+              for p in "$TEMPLATES_PATH" "$SKILLS_PATH"; do
+                if [ ! -d "/content/$p" ]; then
+                  echo "ERROR: $p is not in the archive." >&2
+                  echo "Present at the archive root:" >&2
+                  ls /content | head -20 >&2
+                  exit 1
+                fi
+              done
+              echo "content ready: $(du -sh "/content/$TEMPLATES_PATH" "/content/$SKILLS_PATH" | tr '\n' ' ')"
+          resources:
+            requests: {cpu: 20m, memory: 96Mi}
+            limits: {cpu: "1", memory: 512Mi}
+      containers:
+        - name: inject
+          image: image-registry.openshift-image-registry.svc:5000/openshift/cli:latest
+          volumeMounts:
+            - name: content
+              mountPath: /content
+          env:
+            - name: SEAT_COUNT
+              value: {{ .Values.seats.count | quote }}
+            - name: NS_PREFIX
+              value: {{ .Values.seats.namespacePrefix | quote }}
+            # ON THIS CONTAINER TOO, not only on the init container.
+            # The gateway-wait loop below runs HERE, and the script
+            # runs under `set -u`: with WAIT_POLLS set only on the
+            # fetch init container, every seat aborted at the first
+            # `seq 1 "$WAIT_POLLS"` with "unbound variable" and the
+            # Job reported `injected=0 skipped=0 failed=30`. It read
+            # as "no gateway pod after waiting", i.e. a timing
+            # problem, on a cluster where all 30 Claws were Ready.
+            - name: WAIT_POLLS
+              value: {{ .Values.paths.gatewayWaitPolls | quote }}
+            - name: HOME_DIR
+              value: {{ .Values.paths.home | quote }}
+            - name: SKILL_LIST
+              value: {{ join " " .Values.skills.names | quote }}
+            - name: TEMPLATES_PATH
+              value: {{ .Values.skills.templatesPath | quote }}
+            - name: SKILLS_PATH
+              value: {{ .Values.skills.skillsPath | quote }}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -uo pipefail   # not -e: count, never abort on one seat
+
+              TPL="/content/${TEMPLATES_PATH}"
+              SK="/content/${SKILLS_PATH}"
+              WS="${HOME_DIR}/workspace"
+              MAIN="${HOME_DIR}/workspace/main"
+
+              inject_seat() {
+                local ns="$1" pod ok=1
+
+                # oc cp needs a pod name, not a deployment.
+                # Wait for the gateway. Same reasoning as the heartbeat
+                # hook: there is no "next sync" to catch a skipped seat.
+                pod=""
+                for w in $(seq 1 "$WAIT_POLLS"); do
+                  pod=$(oc get pods -n "$ns" -l claw.sandbox.redhat.com/instance=instance \
+                         --no-headers 2>/dev/null \
+                        | grep '^instance-' | grep -v proxy | grep -v pairing \
+                        | awk '$3=="Running"{print $1}' | head -1 || true)
+                  [ -n "$pod" ] && break
+                  [ "$w" = "1" ] && echo "  $ns: waiting for the gateway pod"
+                  sleep 15
+                done
+                [ -z "$pod" ] && { echo "  $ns: no running gateway pod after waiting"; return 1; }
+
+                oc exec "$pod" -n "$ns" -c gateway -- mkdir -p "$WS" "$MAIN" >/dev/null 2>&1 || true
+
+                for f in IDENTITY.md TOOLS.md SOUL.md; do
+                  [ -f "$TPL/$f" ] || continue
+                  oc cp "$TPL/$f" "$pod:$WS/$f" -n "$ns" -c gateway >/dev/null 2>&1 || ok=0
+                done
+
+                for s in $SKILL_LIST; do
+                  [ -f "$SK/$s/SKILL.md" ] || { echo "  $ns: $s not in the archive"; ok=0; continue; }
+                  oc exec "$pod" -n "$ns" -c gateway -- mkdir -p "$WS/skills/$s" "$MAIN/skills/$s" >/dev/null 2>&1 || true
+                  if oc cp "$SK/$s/SKILL.md" "$pod:$WS/skills/$s/SKILL.md" -n "$ns" -c gateway >/dev/null 2>&1; then
+                    # main/ is the tree the agent actually reads.
+                    oc exec "$pod" -n "$ns" -c gateway -- \
+                      cp "$WS/skills/$s/SKILL.md" "$MAIN/skills/$s/SKILL.md" >/dev/null 2>&1 || ok=0
+                  else
+                    ok=0
+                  fi
+                done
+
+                # VERIFY against the LIVE tree. oc cp has been seen to
+                # report success while leaving the file absent, and
+                # presence in workspace/ proves nothing -- the agent
+                # reads main/.
+                for s in $SKILL_LIST; do
+                  oc exec "$pod" -n "$ns" -c gateway -- \
+                    test -s "$MAIN/skills/$s/SKILL.md" >/dev/null 2>&1 \
+                    || { echo "  $ns: $s not present in main/ after copy"; ok=0; }
+                done
+
+                [ "$ok" = "1" ]
+              }
+
+              done_=0; skipped=0; declare -a FAILED=()
+              for n in $(seq 1 "$SEAT_COUNT"); do
+                ns="${NS_PREFIX}${n}"
+                if ! oc get namespace "$ns" >/dev/null 2>&1; then
+                  echo "  $ns: namespace not found or not readable"; skipped=$((skipped+1)); continue
+                fi
+                if inject_seat "$ns"; then done_=$((done_+1)); else FAILED+=("$n"); fi
+              done
+
+              if [ "${#FAILED[@]}" -gt 0 ] && [ -n "${FAILED[0]:-}" ]; then
+                echo "retrying ${#FAILED[@]} seat(s): ${FAILED[*]}"
+                declare -a STILL=()
+                for n in "${FAILED[@]}"; do
+                  inject_seat "${NS_PREFIX}${n}" && done_=$((done_+1)) || STILL+=("$n")
+                done
+                FAILED=("${STILL[@]:-}")
+              fi
+
+              echo "injected=$done_ skipped=$skipped failed=${#FAILED[@]} of $SEAT_COUNT"
+              if [ "${#FAILED[@]}" -gt 0 ] && [ -n "${FAILED[0]:-}" ]; then
+                echo "ERROR: seats without skills: ${FAILED[*]}" >&2
+                exit 1
+              fi
+          resources:
+            requests: {cpu: 20m, memory: 96Mi}
+            limits: {cpu: "1", memory: 512Mi}
+{{- end }}

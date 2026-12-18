@@ -171,6 +171,19 @@ fi
 # ── Routes CSV output file ──────────────────────────────────────────
 ROUTES_CSV="${SCRIPT_DIR}/routes-ocp.csv"
 
+# TWO KINDS OF SEAT, TWO PLACES THE ENTRY POINT LIVES.
+#
+# An operator seat publishes an `audience` Route and keeps its token on the
+# Claw CR's .status.url. A SANDBOXED seat (seats.sandboxed) has no Claw CR at
+# all, so neither exists: its entry point is the OpenShell Console Route and
+# its token is mirrored into a Secret. Looking only at `audience` is how a
+# cut-over seat ends up either missing from the pool or registered with an
+# empty token -- assigned correctly and unusable, because the broker redirects
+# to https://host${token_fragment} and the attendee meets a login prompt they
+# have no credentials for.
+SANDBOX_ROUTE_NAME="${SANDBOX_ROUTE_NAME:-openshell-console}"
+SANDBOX_TOKEN_SECRET="${SANDBOX_TOKEN_SECRET:-openshell-claw-gateway-token}"
+
 # ══════════════════════════════════════════════════════════════════════
 # Single-namespace fast path
 # ══════════════════════════════════════════════════════════════════════
@@ -199,12 +212,19 @@ if [[ -n "$UPDATE_NAMESPACE" ]]; then
 
   NEW_HOST=$(KUBECONFIG="$FOUND_KUBECONFIG" oc get route audience -n "$UPDATE_NAMESPACE" -o jsonpath='{.spec.host}' 2>/dev/null || true)
   if [[ -z "$NEW_HOST" ]]; then
-    echo -e "${RED}Error: no audience route in ${UPDATE_NAMESPACE}.${RESET}"
+    NEW_HOST=$(KUBECONFIG="$FOUND_KUBECONFIG" oc get route "$SANDBOX_ROUTE_NAME" -n "$UPDATE_NAMESPACE" -o jsonpath='{.spec.host}' 2>/dev/null || true)
+  fi
+  if [[ -z "$NEW_HOST" ]]; then
+    echo -e "${RED}Error: no audience or ${SANDBOX_ROUTE_NAME} route in ${UPDATE_NAMESPACE}.${RESET}"
     exit 1
   fi
 
   STATUS_URL=$(KUBECONFIG="$FOUND_KUBECONFIG" oc get claw instance -n "$UPDATE_NAMESPACE" -o jsonpath='{.status.url}' 2>/dev/null || true)
   TOKEN_FRAG=$(echo "$STATUS_URL" | grep -o '#token=.*' || true)
+  if [[ -z "$TOKEN_FRAG" ]]; then
+    RAW=$(KUBECONFIG="$FOUND_KUBECONFIG" oc get secret "$SANDBOX_TOKEN_SECRET" -n "$UPDATE_NAMESPACE" -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null || true)
+    [[ -n "$RAW" ]] && TOKEN_FRAG="#token=${RAW}"
+  fi
   # OCP-direct: public_host = backend_host (the real OCP route)
   NEW_LINE="${NEW_HOST},${NEW_HOST},true,${UPDATE_NAMESPACE},${TOKEN_FRAG}"
 
@@ -288,9 +308,16 @@ for i in "${!CLUSTER_ENTRIES[@]}"; do
   for NS in "${NAMESPACES[@]}"; do
     (
       host=$(KUBECONFIG="$CLUSTER_KUBECONFIG" oc get route audience -n "$NS" -o jsonpath='{.spec.host}' 2>/dev/null || true)
+      if [[ -z "$host" ]]; then
+        host=$(KUBECONFIG="$CLUSTER_KUBECONFIG" oc get route "$SANDBOX_ROUTE_NAME" -n "$NS" -o jsonpath='{.spec.host}' 2>/dev/null || true)
+      fi
       if [[ -n "$host" ]]; then
         status_url=$(KUBECONFIG="$CLUSTER_KUBECONFIG" oc get claw instance -n "$NS" -o jsonpath='{.status.url}' 2>/dev/null || true)
         token_fragment=$(echo "$status_url" | grep -o '#token=.*' || true)
+        if [[ -z "$token_fragment" ]]; then
+          raw=$(KUBECONFIG="$CLUSTER_KUBECONFIG" oc get secret "$SANDBOX_TOKEN_SECRET" -n "$NS" -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null || true)
+          [[ -n "$raw" ]] && token_fragment="#token=${raw}"
+        fi
         # OCP-direct: public_host = backend_host (the real OCP route)
         echo "${host},${host},true,${NS},${token_fragment}" > "${DISCOVERY_TMPDIR}/${CLUSTER_ID}_${NS}"
       fi
@@ -312,7 +339,7 @@ for i in "${!CLUSTER_ENTRIES[@]}"; do
       ((TOTAL_ROUTE_COUNT++)) || true
       NS_LIST+=" $NS"
     else
-      echo -e "    ${YELLOW}⚠${RESET} No audience route in $NS — skipping"
+      echo -e "    ${YELLOW}⚠${RESET} No audience or ${SANDBOX_ROUTE_NAME} route in $NS — skipping"
       ((TOTAL_SKIP_COUNT++)) || true
     fi
   done

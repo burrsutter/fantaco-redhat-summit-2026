@@ -1,0 +1,205 @@
+{{- if .Values.observability.maasUsageMetrics.enabled }}
+{{/*
+Make the MaaS usage dashboards show something.
+
+THE SYMPTOM. Observe & monitor -> Dashboard -> dashboard-3-maas-usage-admin
+renders an empty chart on a cluster where everything reports healthy: DSCI
+MonitoringStackAvailable=True, 11 pods in redhat-ods-monitoring, Perses up,
+the feature flag on. Nothing is broken; the metric simply does not exist.
+
+WHY. The dashboards query authorized_hits_total / authorized_calls_total,
+which Limitador only exposes if Kuadrant is told to publish them. Two
+switches are off by default and neither is modelled anywhere in this chart:
+
+  kuadrant/kuadrant        spec.observability.enable
+  maastenantconfig/default-tenant  spec.telemetry
+
+With observability off, Kuadrant does not merely leave the monitors
+unlabelled -- it never creates them. Measured on cluster-z5spv 2026-12-08:
+zero podmonitors/servicemonitors for limitador, authorino or istio, so
+nothing scraped and no series was ever produced.
+
+AND THE LABEL. Turning observability on makes Kuadrant create six monitors
+within seconds, but the RHOAI OTel collector's target allocator selects
+monitors by monitoring.opendatahub.io/scrape=true across all namespaces, and
+Kuadrant does not set it. Creating the monitors is therefore only half of it;
+without the label the collector still scrapes nothing.
+
+This is the GitOps equivalent of step 7 of the scripts path's
+deploy-rhoai-observability.sh, which is where all of the above was learned.
+
+The ServiceAccount, ClusterRole and ClusterRoleBinding are deliberately NOT
+hooks. A PostSync hook only fires when Argo actually syncs, and hook
+resources are not part of the diff -- a component that renders nothing but
+hooks is green forever and never runs. That is exactly how the dashboard
+flags in components/mcp-catalog silently never applied.
+*/}}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: maas-usage-metrics
+  namespace: {{ .Values.observability.maasUsageMetrics.kuadrantNamespace }}
+  annotations:
+    # Hash the hook's inputs onto a real resource so changing them gives Argo
+    # a diff to notice and the hook re-runs instead of sitting Synced.
+    openclaw.dev/hook-config: {{ printf "%v|%v|%v" .Values.observability.maasUsageMetrics.enabled .Values.observability.maasUsageMetrics.maasNamespace .Values.observability.maasUsageMetrics.monitors | sha256sum | trunc 16 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: maas-usage-metrics
+rules:
+  # The two switches.
+  - apiGroups: ["kuadrant.io"]
+    resources: ["kuadrants"]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["maas.opendatahub.io"]
+    resources: ["maastenantconfigs"]
+    verbs: ["get", "patch", "update"]
+  # The monitors Kuadrant creates, which live in several namespaces.
+  - apiGroups: ["monitoring.coreos.com"]
+    resources: ["podmonitors", "servicemonitors"]
+    verbs: ["get", "list", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: maas-usage-metrics
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: maas-usage-metrics
+subjects:
+  - kind: ServiceAccount
+    name: maas-usage-metrics
+    namespace: {{ .Values.observability.maasUsageMetrics.kuadrantNamespace }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: maas-usage-metrics
+  namespace: {{ .Values.observability.maasUsageMetrics.kuadrantNamespace }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      serviceAccountName: maas-usage-metrics
+      restartPolicy: OnFailure
+      containers:
+        - name: enable
+          image: image-registry.openshift-image-registry.svc:5000/openshift/cli:latest
+          env:
+            - name: KUADRANT_NS
+              value: {{ .Values.observability.maasUsageMetrics.kuadrantNamespace | quote }}
+            - name: MAAS_NS
+              value: {{ .Values.observability.maasUsageMetrics.maasNamespace | quote }}
+            - name: TENANT_CONFIG
+              value: {{ .Values.observability.maasUsageMetrics.tenantConfig | quote }}
+            - name: MONITORS
+              value: {{ join " " .Values.observability.maasUsageMetrics.monitors | quote }}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -uo pipefail
+
+              # 1. Kuadrant observability -- this is what CREATES the monitors.
+              if oc get kuadrant kuadrant -n "$KUADRANT_NS" >/dev/null 2>&1; then
+                oc patch kuadrant kuadrant -n "$KUADRANT_NS" --type merge \
+                  -p '{"spec":{"observability":{"enable":true}}}' \
+                  && echo "kuadrant observability enabled" \
+                  || echo "WARN: could not patch kuadrant" >&2
+              else
+                echo "WARN: no kuadrant CR in $KUADRANT_NS -- is Connectivity Link installed?" >&2
+              fi
+
+              # 2. Per-user / per-model dimensions. Without captureUser the
+              #    dashboards render one undifferentiated row.
+              if oc get maastenantconfig "$TENANT_CONFIG" -n "$MAAS_NS" >/dev/null 2>&1; then
+                oc patch maastenantconfig "$TENANT_CONFIG" -n "$MAAS_NS" --type merge \
+                  -p '{"spec":{"telemetry":{"enabled":true,"metrics":{"captureOrganization":true,"captureUser":true,"captureGroup":false,"captureModelUsage":true}}}}' \
+                  && echo "maas telemetry enabled" \
+                  || echo "WARN: could not patch $TENANT_CONFIG" >&2
+              else
+                echo "WARN: no maastenantconfig/$TENANT_CONFIG in $MAAS_NS" >&2
+              fi
+
+              # 3. Label the monitors. They appear a few seconds after step 1,
+              #    so poll rather than assuming. if/then, NOT `cond && ...`:
+              #    an AND-list whose test fails returns 1, which under set -e
+              #    would end the job on the first poll.
+              echo "waiting for Kuadrant to create its monitors"
+              for i in $(seq 1 30); do
+                found=0
+                for m in $MONITORS; do
+                  kind=${m%%:*}; rest=${m#*:}; name=${rest%%:*}; ns=${rest##*:}
+                  if oc get "$kind" "$name" -n "$ns" >/dev/null 2>&1; then
+                    found=$((found + 1))
+                  fi
+                done
+                echo "  poll $i/30: $found of $(echo $MONITORS | wc -w) present"
+                if [ "$found" -ge 2 ]; then break; fi
+                sleep 10
+              done
+
+              # LABEL, THEN READ IT BACK, THEN RETRY. Three separate reasons,
+              # and the first one cost a cluster its Usage dashboard.
+              #
+              # 1. THE LABEL CAN BE LOST TO A RACE. Kuadrant creates
+              #    kuadrant-limitador-monitor when observability is enabled
+              #    above and reconciles it immediately afterwards, so a label
+              #    applied in that window can vanish with the object. On
+              #    rosa-4brhx the poll reported "6 of 6 present" and the very
+              #    next line said the limitador monitor was not present.
+              # 2. LIMITADOR IS THE ONE THAT MATTERS. authorized_hits_total
+              #    and authorized_calls_total -- every number on the Usage
+              #    dashboard -- come from Limitador alone. Lose that one label
+              #    and the dashboard reads 0 tokens, 0 requests, 0 active
+              #    users while inference is demonstrably working.
+              # 3. THE OLD MESSAGE LIED. It printed "not present" for ANY
+              #    failure, so an RBAC error, a webhook rejection and a
+              #    genuine absence were indistinguishable -- and the job
+              #    exited 0 regardless.
+              #
+              # Reading the write back is the only check that distinguishes
+              # "applied" from "accepted and gone".
+              missing=""
+              for m in $MONITORS; do
+                kind=${m%%:*}; rest=${m#*:}; name=${rest%%:*}; ns=${rest##*:}
+                ok=0; err=""
+                for a in $(seq 1 6); do
+                  if ! oc get "$kind" "$name" -n "$ns" >/dev/null 2>&1; then
+                    err="absent"; sleep 10; continue
+                  fi
+                  err=$(oc label "$kind" "$name" -n "$ns" \
+                          monitoring.opendatahub.io/scrape=true --overwrite 2>&1) || true
+                  v=$(oc get "$kind" "$name" -n "$ns" \
+                        -o jsonpath='{.metadata.labels.monitoring\.opendatahub\.io/scrape}' 2>/dev/null || true)
+                  if [ "$v" = "true" ]; then ok=1; break; fi
+                  sleep 10
+                done
+                if [ "$ok" = 1 ]; then
+                  echo "labelled $ns/$name ($kind)"
+                else
+                  echo "NOT LABELLED $ns/$name ($kind): ${err:-unknown}" >&2
+                  missing="$missing $ns/$name"
+                fi
+              done
+
+              # Still not an error overall -- which monitors exist depends on
+              # what is installed -- but say so loudly and name them, instead
+              # of burying it in a line that reads like a no-op.
+              if [ -n "$missing" ]; then
+                echo "WARNING: these monitors are unlabelled and will NOT be scraped:$missing" >&2
+              fi
+
+              echo "done. Metrics appear only after real MaaS traffic;"
+              echo "query authorized_hits_total to confirm."
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+{{- end }}

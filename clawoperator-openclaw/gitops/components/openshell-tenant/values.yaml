@@ -1,0 +1,425 @@
+# Per-tenant half of the OpenShell add-on.
+#
+# THE BEAT THIS EXISTS TO SHOW. The tenant's OWN claw -- the one the attendee
+# actually chats with -- runs inside an OpenShell sandbox, under a policy the
+# supervisor enforces at layer 7. Not a demo pair sitting next to an
+# unsandboxed console: the console IS the sandboxed thing.
+#
+# ONE SANDBOX PER SEAT, AND ONE POLICY DIVISION PER SEAT. This replaced an
+# earlier shape where every tenant got two sandboxes, openclaw-open and
+# openclaw-secured, differing only in egress policy. That demonstrated the
+# contrast within one tenant, but it also meant the sandboxes were extras
+# beside the real claw, and nobody chatted with them.
+#
+# The contrast did not go away, it moved up a level: seats render different
+# policies, so two attendees side by side show it, which is also the truer
+# story -- Developers and Credit are different people, not one person with two
+# claws. The policies themselves are unchanged, and so is the beat they carry:
+#
+#   policy-open.yaml      GitLab full + GitHub read-only -> both forges reachable
+#   policy-secured.yaml   GitLab full only               -> GitHub unreachable
+#
+# And the two GitHub refusals are NOT the same refusal, which is the point:
+# policy-secured omits the host from its policy entirely, so deny-by-default
+# means the socket never opens; policy-open allows the host but not the method,
+# so the supervisor answers at layer 7 naming the policy and the rule that would
+# have been required. A host-level allowlist can express neither.
+#
+# FORWARDED VALUES. openshell.*, maas.* and mcp.* are forwarded from
+# tenant/values.yaml. The copies here are the LOSING ones -- ADR A9.
+
+tenant:
+  # The tenant's namespace. Also the source of its workspace name, via the
+  # 19-char derivation in templates/_helpers.tpl.
+  namespace: ""
+  name: ""
+  # Workspace name for this tenant on the central gateway. Empty derives it from
+  # tenant.namespace, capped at the gateway's 19-character limit -- see
+  # templates/_helpers.tpl. Set it only to pin a name explicitly.
+  workspaceName: ""
+
+cluster:
+  # Apps domain, for the MaaS gateway host the policies allow.
+  appsDomain: ""
+
+openshell:
+  # Where the gateway lives, and where the sandbox pods land.
+  #
+  # NOT the tenant's namespace, and not a choice: server.sandboxNamespace is one
+  # gateway-level value, so every sandbox on the cluster is here. The tenant's
+  # ResourceQuota and its NetworkPolicies therefore do NOT apply to its own
+  # sandboxes. What isolates a tenant is its workspace plus the policy the
+  # supervisor enforces inside the sandbox.
+  namespace: "openshell"
+  gatewayService: "openshell"
+  gatewayPort: 8080
+  # MUST MATCH components.openshell.workspaceMode IN THE CLUSTER CHART. This
+  # copy does not decide anything on the gateway -- the gateway's own value
+  # does -- it only decides whether this chart renders
+  # templates/workspace-prereqs.yaml into the tenant namespace. So the two
+  # disagreeing is a real failure mode with two shapes:
+  #
+  #   gateway "operator", this "shared"  -> no ServiceAccount, Role or
+  #     RoleBinding in this namespace, and every sandbox here fails to
+  #     provision. Visible as ConfigurationPending, not as an RBAC error.
+  #   gateway "shared", this "operator"  -> four unused objects in the tenant
+  #     namespace. Harmless, and misleading to the next reader.
+  #
+  # The tenant Application is rendered by tenant/, which reads the same
+  # cluster value, so in a normal deployment they cannot drift. They can drift
+  # when this chart is installed by hand.
+  workspaceMode: "shared"
+  # The gateway's OWN ServiceAccount. In operator mode the RoleBinding above
+  # names it, so the gateway may act in this namespace from outside it.
+  gatewaySaName: "openshell"
+  # The ServiceAccount the gateway assigns to sandbox PODS. It has to exist in
+  # whichever namespace the pod lands in, which in operator mode is this one.
+  # The name is the gateway's `service_account_name`, so changing it here
+  # alone makes the sandbox pod unschedulable with no ServiceAccount.
+  sandboxSaName: "openshell-sandbox"
+  # MUST MATCH THE GATEWAY'S MINOR. A 0.0.x CLI cannot drive a 0.1.x gateway:
+  # it fails with "missing authorization header" and worse.
+  cliVersion: "0.1.9"
+  # OpenClaw 2026.6.35 with the MLflow preview plugins, with node at
+  # /usr/local/bin/node, curl and git at /usr/bin.
+  #
+  # 6.35 AND NOT THE NEWER 2026.9.8, AND THE REASON IS THE otel EXTENSION.
+  # Measured by listing /app/dist/extensions inside a live sandbox of each:
+  # this image carries 70 extensions including diagnostics-otel AND
+  # diagnostics-prometheus; the 9.8 build carries 65 and NONE of them match
+  # otel, mlflow or diagnostics (checked with a positive control that the
+  # directory was non-empty, so the empty grep is a real absence). MLflow
+  # traces are the demo's observability beat, so 9.8 cannot carry it.
+  #
+  # It also removes a version skew that was visible to attendees: 6.35 serves
+  # the chat at /chat?session=agent:default:main while 9.8 serves /chat/default,
+  # so the sandboxed Console and the operator Console had different URLs for
+  # the same thing.
+  #
+  # THE CONFIG SCHEMA MOVES WITH THE IMAGE, IN BOTH DIRECTIONS. 6.35 refuses
+  # agents.ownership, agents.entries and agents.defaults.systemAgent, which 9.8
+  # required; 9.8 refuses agents.defaults.memorySearch, which 6.35 accepts.
+  # Going back to 9.8 means reverting templates/config-configmap.yaml's agents
+  # block in the same commit -- see the measurements recorded there.
+  #
+  # NOT BUILT BY THIS REPO, which is the one thing here that is weaker than the
+  # 9.8 image it replaces: that one came from images/openclaw-sandbox/Containerfile,
+  # this is a third-party preview tag. The digest pin below is what keeps it
+  # from moving under us, but it is a dependency to watch.
+  #
+  # PUBLIC, AND THAT HAD TO BE DONE ON PURPOSE. A new Quay repository is
+  # private, and the gateway pulls sandbox images with no pull secret -- so a
+  # private image here is not a registry error, it is a sandbox that never
+  # reaches Ready behind a green Application. See cluster/values.yaml for the
+  # time this repo already paid for that.
+  # PINNED BY DIGEST, with the tag kept for readability. The tag says what it
+  # is; the digest is what is actually pulled, so a retag cannot change what a
+  # tenant gets mid-event.
+  #
+  # PUBLIC, AND THAT HAD TO BE DONE ON PURPOSE -- a new Quay repository is
+  # private, and the gateway pulls sandbox images with no pull secret, so a
+  # private image here is not a registry error but a sandbox that never reaches
+  # Ready behind a green Application.
+  #
+  # VERIFY A DIGEST BY FETCHING IT *BY DIGEST*, NOT BY READING ONE OFF A TAG.
+  # Quay answers a by-tag manifest request with a deprecated schema-1 rendering
+  # (`application/vnd.docker.distribution.manifest.v1+json`) even when Accept
+  # asks only for v2/OCI, and the `docker-content-digest` of that rendering is a
+  # DIFFERENT object that cannot be pulled. Pinning it gave:
+  #   reading manifest sha256:3ae9275d... in quay.io/rcarrata/openclaw-openshell:
+  #   manifest unknown
+  # while the tag itself pulled fine. Measured on cluster-dm7hf 2026-12-02.
+  #
+  # The check that actually proves a pin, anonymously and with no credentials:
+  #   D=$(curl -sS https://quay.io/api/v1/repository/<ns>/<repo>/tag/?onlyActiveTags=true \
+  #       | python3 -c 'import sys,json;print(json.load(sys.stdin)["tags"][0]["manifest_digest"])')
+  #   T=$(curl -sS "https://quay.io/v2/auth?service=quay.io&scope=repository:<ns>/<repo>:pull" \
+  #       | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+  #   curl -sSI -H "Authorization: Bearer $T" \
+  #     -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+  #     "https://quay.io/v2/<ns>/<repo>/manifests/$D"
+  # It must return 200 AND an oci/v2 content-type. Verified for this digest.
+  sandboxImage: "quay.io/bluesman/openclaw:2026.6.35-mlflow-preview8@sha256:a386f56343efd5113c1aace14e97ad85b66b74baa7a703371a0674a527b0d426"
+  # 36 x 10s = 6 minutes for a sandbox to reach Ready.
+  waitPolls: 36
+  # RESOURCES, BECAUSE A SANDBOX OTHERWISE HAS NONE AT ALL. Measured on four
+  # live sandboxes: requests and limits both `<none>`. With nothing to balance
+  # on the scheduler piles them up -- every sandbox and supervisor pod landed on
+  # one control-plane node already at 60% memory while both workers sat at 5%
+  # CPU. The claw-operator's Deployment reserves 768Mi / limits 4Gi, so leaving
+  # these unset is a regression against the thing being replaced.
+  #
+  # EACH OF THESE SETS A REQUEST *AND* A LIMIT, TO THE SAME VALUE. `sandbox
+  # create --help` calls --cpu a "CPU limit", which is incomplete: read back off
+  # the Sandbox CR it produced, the agent container carries
+  # requests{cpu,memory} == limits{cpu,memory}. So these do fix the scheduler
+  # regression above, and no LimitRange is needed for requests -- but there is
+  # no way to ask for the operator's shape, which reserves little and allows a
+  # lot (requests 100m/768Mi, limits 2/4Gi). One number is both, so it has to be
+  # small enough to reserve 250 times over and large enough to be a safe
+  # ceiling.
+  #
+  # The pod still comes out Burstable rather than Guaranteed, because the two
+  # init containers (openshell-sandbox-bootstrap, workspace-init) carry no
+  # resources at all and nothing here can reach them.
+  #
+  # 1 CPU, NOT 2, AND THAT WAS MEASURED THE HARD WAY. With --cpu 2 the pod never
+  # scheduled on cluster-z5spv: "0/5 nodes are available: 2 Insufficient memory,
+  # 5 Insufficient cpu", because 2 cores is now a reservation on a cluster whose
+  # nodes were already 84-96% requested. A claw measures 6m CPU serving its
+  # Console, and the claw this replaces reserved 100m, so 1 core is already ~160x
+  # observed use and 10x the operator's reservation while staying schedulable.
+  # Raise it only with node headroom measured first.
+  #
+  # 1.5Gi because a 6.35 claw serving its Console measured 374Mi with its
+  # supervisor at 26Mi, so this is ~4x observed and 2x the operator's
+  # reservation, under its 4Gi ceiling. Memory was never the blocker: it fit on
+  # 3 of 5 nodes while CPU fit on none.
+  # 250m, LOWERED FROM 1 CORE, and the measurement is what changed -- not an
+  # opinion about safety.
+  #
+  # At 1 core this was the single largest per-tenant cost on the cluster: two
+  # thirds of the 1.48 cores a tenant needs. On cluster-gx496 (10 tenants,
+  # 5 nodes, 61.5 allocatable cores) ten sandboxes reserved ten cores, the
+  # cluster sat at 96% CPU requested, and four tenants could not schedule:
+  #   0/5 nodes are available: 5 Insufficient cpu
+  # Aggregate headroom is not the whole story either -- the reservation has to
+  # fit on ONE node, so at 96% every node had ~0.5 cores free and no node
+  # could take a whole core.
+  #
+  # MEASURED USE IS 6m. Six. Read off six running sandboxes with `oc adm top`
+  # (39m total), and the paragraph below already said a claw measures 6m
+  # serving its Console. 250m is 40x that, and still 2.5x the reservation the
+  # claw-operator used for the thing this replaces (100m).
+  #
+  # IT IS A CEILING AS WELL AS A RESERVATION -- the OpenShell CRD sets
+  # requests == limits from this one number, so a sandbox cannot burst above
+  # it. That is the real risk and the reason not to go lower: a turn that
+  # needs more CPU gets throttled rather than scheduled elsewhere. 40x
+  # observed is the margin chosen for that, not for scheduling.
+  #
+  # At 15 tenants this is the difference between 96% and 78% of a stock
+  # 5-node RHDP cluster.
+  sandboxCpu: "250m"
+  sandboxMemory: "1536Mi"
+  # KEPT UNDER 19 CHARACTERS DELIBERATELY. The documented 19-char cap is on the
+  # WORKSPACE name, not on these -- upstream states it on `workspace create
+  # --name` (crates/openshell-cli/src/main.rs at v0.1.9): "DNS-1123 label:
+  # lowercase alphanumeric and hyphens, max 19 chars". Nothing upstream
+  # documents a cap for a sandbox name, and a longer one was not tested here,
+  # so these stay inside the one limit that is known. openclaw-open is 13 and
+  # openclaw-secured is 16.
+  # ONE ENTRY, AND THE TEMPLATES ASSUME THAT. This is still a list because the
+  # provisioning hook ranges over it and because a second sandbox is a
+  # legitimate thing to want for a side-by-side demo, but the console
+  # templates publish `(first .Values.openshell.sandboxes)` only -- a second
+  # entry gets a sandbox with no Route. Publishing more than one means one
+  # nginx Deployment and one Route per sandbox, which is a change to
+  # templates/console-*.yaml, not a values edit.
+  #
+  # `claw`, not `openclaw-open`: the name shows up in the sandbox hostname the
+  # gateway mints (<workspace>--claw--ui) and in the Console's sandbox list,
+  # and this one IS the tenant's claw rather than one posture of it.
+  sandboxes:
+    - name: "claw"
+      policy: "policy-open.yaml"
+      division: "Developers (open: GitHub read-only + GitLab)"
+
+# The attendee-facing Console for the sandboxed claw.
+#
+# WHY A PROXY SITS IN FRONT OF IT AT ALL, measured rather than assumed: the
+# OpenShell runtime device-binds every listener to loopback. A server asking
+# for 0.0.0.0:18789 shows up in the pod netns as "0.0.0.0%lo:18789", so the
+# ingress router cannot reach it even with a NetworkPolicy allowing the node
+# CIDR, and Route -> Service -> pod (how the claw-operator publishes a claw)
+# is impossible for a sandbox. The supervisor boundary is the only door, and
+# the gateway's Host-based proxy is the only published path to it.
+#
+# But the gateway answers that path only on the host it minted
+# (<workspace>--<sandbox>--<service>.openshell.localhost:8080), which a browser
+# can never send to a public HTTPS URL. So one tiny nginx rewrites the Host and
+# nothing else.
+#
+# AND WHY THAT IS SAFE, which is the part that matters: the gateway serves its
+# FULL, UNAUTHENTICATED admin gRPC API on every hostname it answers -- measured,
+# with zero credentials, GetCurrentUser returns roles openshell-user AND
+# openshell-admin with scope openshell:all, and ListWorkspaces returns every
+# tenant's workspaces. Pointing a Route at the gateway Service would publish
+# that to the internet. This shape does not:
+#
+#   * the Route targets the PROXY, so the router never reaches the gateway and
+#     openshell-gateway-allow-platform-and-tenants stays untouched
+#   * nginx proxies HTTP/1.1 upstream, which structurally CANNOT carry gRPC,
+#     so the admin API is unreachable by protocol, not by configuration
+#   * plus an explicit 403 on /openshell.v1.* as belt and braces
+#   * the proxy pins ONE Host, so exactly one sandbox service is reachable
+#
+# Verified end to end through the public Route: the Console loaded with the
+# token, and ListWorkspaces returned 403 with zero workspace names in the body.
+console:
+  # Rendered only for a sandboxed seat. The tenant chart sets this from
+  # seat.sandboxed so that a seat cannot end up with both an operator Console
+  # and a sandboxed one -- two URLs for one claw, one of them unsandboxed,
+  # is worse than either alone.
+  enabled: false
+  # Empty derives <namespace>-claw.<cluster.appsDomain>. ONE DNS LABEL,
+  # deliberately: the default *.apps wildcard certificate matches a single
+  # label, so a two-label host is served but every browser marks it Not Secure.
+  host: ""
+  # The NAME of the exposed service on the gateway. It appears in the Host the
+  # gateway mints, so nginx and `service expose` must agree on it exactly.
+  serviceName: "ui"
+  # The Secret the gateway token is minted into, create-if-absent, by the
+  # provisioning hook -- the same pattern as the JWT and KEK hooks in
+  # components/openshell. Never a value in this file.
+  tokenSecretName: "openshell-claw-gateway-token"
+  image: "image-registry.openshift-image-registry.svc:5000/openshift/nginx:1.24-ubi9"
+
+# Tracing to the MLflow collector the cluster chart deploys.
+#
+# TWO LAYERS, NOT THREE, AND NO NetworkPolicy -- which is the opposite of the
+# seat and is worth knowing before anyone goes looking for one. What this needs
+# is the agent config (diagnostics.otel plus the OTEL_* env in
+# templates/config-configmap.yaml) and the sandbox policy rule (mlflow_collector
+# in templates/_policy.tpl). That is all.
+#
+# WHY NO NetworkPolicy, measured on the live policies rather than assumed: a
+# sandbox workload pod has NO direct egress whatsoever.
+# `openshell-sandbox-workloads` declares policyTypes [Ingress, Egress] and then
+# lists NO egress rules at all, which in NetworkPolicy semantics denies egress
+# outright; the per-pair `os-control-<uuid>` policy adds exactly one exception,
+# port 5500 to its own supervisor. Every outbound connection the agent makes is
+# therefore made BY the supervisor, and `openshell-sandbox-supervisors` carries
+# `egress: [{}]` -- unrestricted. So the network path to the collector already
+# exists and the only thing that was ever blocking it is the L7 policy.
+#
+# components/seat/templates/tracing-egress.yaml exists because the operator's
+# claw is an ordinary pod with its own egress. A sandbox is not. Adding the
+# equivalent here would select pods whose egress is already fully mediated: it
+# would change nothing and would read, to the next person, as the thing that
+# makes tracing work.
+#
+# The endpoint is the single source of truth: the policy's host and port are
+# both PARSED OUT of it by helpers in templates/_helpers.tpl. ADR A15 applied
+# to the collector instead of the model -- allowlist one host, dial another,
+# and the agent answers happily while every span dies at connect().
+tracing:
+  enabled: true
+  # Forwarded resolved from the tenant chart's own tracing.traceEndpoint helper,
+  # so the sandbox and the seat send to the same collector by construction.
+  endpoint: "http://openclaw-mlflow-collector.openclaw-tracing.svc.cluster.local:4318/v1/traces"
+  # Normally empty: on the collector path the workspace and experiment-id
+  # headers are the collector's to set, not the sandbox's.
+  headers: ""
+
+maas:
+  # The OpenAI-compatible base URL the agents think through, forwarded from the
+  # tenant chart so it is the same endpoint the seat's Claw uses.
+  apiBase: ""
+  model: "qwen3-235b-a22b"
+  # The per-tenant key the seat-keys Application minted. Read from the Secret,
+  # never templated: it does not exist at render time.
+  keySecretName: "maas-api-key"
+  # Resolved by the tenant chart and forwarded, so the policy's allowlisted
+  # host and the agent config's baseUrl are the same string by construction.
+  # Empty falls back to maas.<cluster.appsDomain> for standalone rendering.
+  gatewayHost: ""
+  contextWindow: 262144
+  contextTokens: 200000
+  maxTokens: 16384
+
+# A SECOND COPY OF THE LIST IN components/seat/values.yaml, and ADR A9 applies:
+# grep for every copy before changing it. The tenant chart does not forward this
+# block to the seat either, so the two defaults have to be kept identical by
+# hand. If they diverge, the sandboxed agents get tools the seat does not have
+# (or egress rules for servers that do not exist) with nothing reporting it.
+mcp:
+  # Give the sandboxed agents the same FantaCo tools the seat's Claw has.
+  #
+  # ON BY DEFAULT, because this repo's own lesson is that an agent with no tools
+  # is not the demo. But note what is different in a sandbox: the claw-operator
+  # derives its proxy allowlist from the Claw's spec.mcpServers, and NOTHING
+  # derives it here -- every MCP host needs its own policy rule with
+  # /usr/local/bin/node allowed, or the tools are configured and every call dies
+  # at connect(). The sandbox pods are also in another namespace, so these are
+  # cross-namespace Service names.
+  enabled: true
+  servers:
+    - {name: "customer", service: "mcp-customer-service", port: 9001}
+    - {name: "product", service: "mcp-product-service", port: 9003}
+    - {name: "sales-order", service: "mcp-sales-order-service", port: 9004}
+
+policy:
+  # Hosts the agents may reach, beyond the MaaS gateway and the MCP servers.
+  npmRegistry: true
+  gitlab: true
+  redhatDocs: true
+  # PyPI is deliberately absent and that is not an omission: the openshell-base
+  # image ships no python3 (verified by running the image), so a pypi rule would
+  # allowlist a binary path that does not exist. Add python3 to the Containerfile
+  # before adding the rule back.
+
+# SKILLS ARE SEEDED NOW, and the reason the old comment here said they were not
+# is worth keeping: when the sandboxes were a demo pair sitting beside the real
+# claw, skills did not participate in the egress-policy beat -- the agent
+# reaches GitHub or it does not, with or without them. Now the sandbox IS the
+# tenant's claw, so an attendee asking for /quote has to get it. An agent with
+# no skills is not the demo.
+#
+# WHAT CHANGED TO MAKE IT CHEAP. The content moved from the repo root into
+# files/ in THIS chart, so Helm reads it with .Files.Glob at render time. That
+# is 52K of markdown in a ConfigMap, against the ~81MB repo-archive fetch
+# components/tenant-runtime pays per seat per sync. There is still exactly one
+# canonical copy -- tenant-runtime's skills.templatesPath and skills.skillsPath
+# were repointed at the new location in the same change, so the operator path
+# reads the same files from the archive.
+#
+# DELIVERY IS base64-OVER-exec, NOT `sandbox upload`, and that is not a
+# preference. The CLI's upload path needs an ssh client in the hook pod, which
+# openshift/cli does not have, so every upload fails with "upload SSH transport
+# failed: No such file or directory" -- see the long note in
+# templates/provision-job.yaml. `sandbox create --upload` is additionally
+# unusable here because it "cannot be combined with a trailing command", and
+# the trailing command is what makes the gateway the sandbox's main process.
+# The hook's existing put_file() already does base64-over-exec with an exact
+# byte-count check, so skills reuse it.
+#
+# THEY SURVIVE A POD RECREATE FOR FREE, which is why writing them once is
+# enough: the sandbox's home is a PVC and the Sandbox CR's shutdownPolicy is
+# Retain, so /sandbox outlives the pod the controller replaces.
+skills:
+  inject: true
+  # A SECOND COPY OF components/tenant-runtime's skills.names, and ADR A9
+  # applies: grep for every copy before changing it. These must match, or the
+  # sandboxed claw and the operator claw answer /quote differently and nothing
+  # reports it.
+  #
+  # Only quote-builder, because that is what the seat gets. files/claw_skills/
+  # holds six others that belong to different demos, and seeding all of them
+  # here would give the sandboxed claw abilities the claw it replaces never had.
+  names:
+    - quote-builder
+  # Dropped into the workspace root alongside the skills. AGENTS.md.append is
+  # appended to AGENTS.md rather than replacing it, which is what its name says
+  # and what the seat's hook does.
+  templates:
+    - "IDENTITY.md"
+    - "SOUL.md"
+    - "TOOLS.md"
+
+images:
+  # oc, curl and bash. Same image the other hooks in this repo use.
+  cli: "image-registry.openshift-image-registry.svc:5000/openshift/cli:latest"
+
+# Per-seat runtime metrics. components/seat does this for the operator path
+# with a ServiceMonitor on the Claw's Service; a sandboxed seat has neither,
+# so templates/servicemonitor.yaml scrapes the Console proxy instead and
+# templates/config-configmap.yaml turns the plugin on.
+#
+# ON by default, because once seat.sandboxed is the only path these ARE the
+# per-seat metrics -- off means the Grafana per-seat views show nothing at
+# all rather than less. Turn it off only if you are not running the RHOAI
+# monitoring stack.
+metrics:
+  enabled: true
+  interval: "30s"

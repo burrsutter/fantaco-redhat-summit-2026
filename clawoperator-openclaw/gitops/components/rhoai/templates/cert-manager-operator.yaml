@@ -1,0 +1,70 @@
+{{- if .Values.rhoai.certManager.enabled }}
+{{/*
+CERT-MANAGER IS A HARD DEPENDENCY FROM RHOAI 3.6, and it is new.
+
+3.6 changed mcp-lifecycle-operator to mount two cert-manager-issued
+secrets -- mcplo-webhook-server-cert and mcplo-metrics-server-cert. On a
+cluster without cert-manager neither is ever created, and the pod sits in
+ContainerCreating for ever:
+
+  MountVolume.SetUp failed for volume "cert":
+    secret "mcplo-webhook-server-cert" not found
+
+Measured on rosa-jm92h: 625 failed mounts over 21 hours. The DSC reports
+`mcplifecycleoperator` not ready and the whole DataScienceCluster stays
+Ready=False, which also drags the rhoai Argo Application to Degraded.
+
+WHY IT DID NOT BREAK THE DEMO THERE, AND WHY THAT IS NOT REASSURING. The
+upgrade left the OLD 3.5.6 pod Running, so the MCP CRDs and the
+mcp-gateway controller kept working on a replica that nothing will
+recreate. MCP looked fine while being one eviction away from gone. A
+FRESH 3.6 install has no old pod to fall back on and gets no MCP at all.
+
+ROSA DOES NOT SHIP IT. Same trap as the Cluster Observability Operator
+next door: "the cluster usually has it" is true on some platforms and
+false here. Install it rather than assume it.
+
+This is the Red Hat build (`openshift-cert-manager-operator`), not the
+community `cert-manager` package -- both are in the catalog and only the
+first is supported.
+*/}}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.rhoai.certManager.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+---
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata:
+  name: {{ .Values.rhoai.certManager.name }}
+  namespace: {{ .Values.rhoai.certManager.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  targetNamespaces:
+    - {{ .Values.rhoai.certManager.namespace }}
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: {{ .Values.rhoai.certManager.name }}
+  namespace: {{ .Values.rhoai.certManager.namespace }}
+  annotations:
+    # BEFORE the RHOAI Subscription (wave 3) and well before the
+    # DataScienceCluster (wave 10): the DSC cannot bring
+    # mcplifecycleoperator to Ready until cert-manager can issue.
+    argocd.argoproj.io/sync-wave: "2"
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+spec:
+  channel: {{ .Values.rhoai.certManager.channel }}
+  name: {{ .Values.rhoai.certManager.name }}
+  source: redhat-operators
+  sourceNamespace: openshift-marketplace
+  installPlanApproval: {{ .Values.rhoai.installPlanApproval | default "Automatic" }}
+{{- end }}

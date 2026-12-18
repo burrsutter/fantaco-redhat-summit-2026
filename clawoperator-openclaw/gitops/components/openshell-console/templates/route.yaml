@@ -1,0 +1,36 @@
+{{- if .Values.route.enabled }}
+---
+# The page a human opens.
+#
+# The host is left to the router by default. That is safe here and would not be
+# with the upstream chart, which needs the host up front to build an OIDC
+# redirect URL it cannot derive -- oauth-proxy learns the callback from the
+# ServiceAccount's oauth-redirectreference annotation instead, which names this
+# Route by name rather than by URL.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: openshell-console
+  namespace: {{ .Values.openshell.namespace }}
+  labels:
+    {{- include "console.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+    # The sandbox terminal is a WebSocket, and a sandbox delete takes ~30s. The
+    # router's defaults cut both off, which reads as the Console hanging.
+    haproxy.router.openshift.io/timeout: {{ .Values.route.timeout | quote }}
+    haproxy.router.openshift.io/timeout-tunnel: {{ .Values.route.timeoutTunnel | quote }}
+spec:
+  {{- with .Values.route.host }}
+  host: {{ . | quote }}
+  {{- end }}
+  to:
+    kind: Service
+    name: openshell-console
+    weight: 100
+  port:
+    targetPort: public
+  tls:
+    termination: {{ .Values.route.termination }}
+    insecureEdgeTerminationPolicy: Redirect
+{{- end }}

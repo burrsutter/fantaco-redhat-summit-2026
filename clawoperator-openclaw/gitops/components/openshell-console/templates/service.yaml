@@ -1,0 +1,22 @@
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openshell-console
+  namespace: {{ .Values.openshell.namespace }}
+  labels:
+    {{- include "console.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  type: ClusterIP
+  selector:
+    app: openshell-console
+  ports:
+    # THE PROXY'S PORT ONLY. The BFF's 8080 is deliberately absent: it is bound
+    # to loopback and it neither authenticates nor authorizes, so publishing it
+    # would be an unauthenticated admin API for the gateway.
+    - name: public
+      port: {{ .Values.authProxy.port }}
+      targetPort: public
+      protocol: TCP

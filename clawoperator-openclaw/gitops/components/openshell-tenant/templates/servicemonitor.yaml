@@ -1,0 +1,71 @@
+{{- if and .Values.console.enabled .Values.metrics.enabled }}
+{{/*
+Per-seat runtime metrics for a SANDBOXED seat.
+
+components/seat ships the operator-path equivalent and targets the Claw's
+own Service. A sandboxed seat has no Claw and no Service of its own, so
+this scrapes the per-tenant Console proxy instead -- the same nginx the
+attendee reaches, which already reverse-proxies the sandbox's HTTP server
+through the gateway. The metrics path is identical to the operator's
+because it is the same OpenClaw build serving it.
+
+WHY NOT SCRAPE THE SANDBOX POD. Two reasons, both discovered by trying:
+its only declared container port is 5500/sandbox-control, and its labels
+are `agents.x-k8s.io/sandbox-name-hash` plus `openshell.ai/boundary-pair`
+-- a content hash and a UUID, both of which change when the sandbox is
+recreated. There is no stable per-tenant label to select on, so a Service
+pointing at it would silently stop matching after any re-provision.
+
+THE SCRAPE LABEL IS NOT OPTIONAL. RHOAI's collector selects monitors by
+monitoring.opendatahub.io/scrape across all namespaces; without it the
+ServiceMonitor is valid, accepted, and never read. Same requirement the
+MaaS usage monitors have.
+
+Triage by symptom:
+  no target at all     -> ServiceMonitor rejected, or the scrape label is
+                          missing; check the prometheus-operator log in
+                          openshift-user-workload-monitoring
+  target present, up=0 -> the sandbox booted without the
+                          diagnostics-prometheus plugin, so the path 404s
+  target up, no series -> scraping the nginx itself rather than the claw;
+                          confirm the path, not the port
+*/}}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: openshell-claw
+  namespace: {{ include "openshellTenant.ns" . }}
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+    monitoring.opendatahub.io/scrape: "true"
+  annotations:
+    argocd.argoproj.io/sync-wave: "10"
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  endpoints:
+    # NO authorization BLOCK, DELIBERATELY. The gateway does require a bearer
+    # token, but a ServiceMonitor cannot deliver one on this stack: the OTel
+    # target allocator distributes scrape configs to collectors over HTTP and
+    # therefore REDACTS inline credentials to the literal string "<secret>".
+    # The collector sends `Authorization: Bearer <secret>`, the gateway reads
+    # a malformed bearer and answers 400, and nothing logs a cause.
+    #
+    # Measured on cluster-fk7xj: the allocator's own /scrape_configs reported
+    # credentials of length 8, and sending a deliberately malformed bearer by
+    # hand reproduced the same 400 while a correct one returned 200.
+    #
+    # RHOAI's own monitors avoid this with credentials_file -- a PATH, which
+    # is safe to ship over HTTP -- pointing at the collector's ServiceAccount
+    # token. That does not help here: the gateway rejects the collector's SA
+    # token with 401 (it accepts only the token it minted), and ten per-tenant
+    # Secrets cannot be mounted into one shared collector.
+    #
+    # So the proxy holds the credential instead and attaches it itself, on a
+    # port the Route does not expose. See templates/console.yaml.
+    - interval: {{ .Values.metrics.interval | quote }}
+      port: metrics
+      path: /api/diagnostics/prometheus
+  selector:
+    matchLabels:
+      app: openshell-console-proxy
+{{- end }}

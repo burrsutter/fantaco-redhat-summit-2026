@@ -1,0 +1,51 @@
+{{/*
+SKIPPED ENTIRELY FOR A SANDBOXED SEAT.
+
+seat.sandboxed means this seat's claw runs inside an OpenShell sandbox
+(components/openshell-tenant) instead of on the claw-operator, so there is no
+Claw CR, no `instance` Deployment and no `instance` Service for any of this to
+point at. Rendering it anyway is not harmless: the audience Route would 503
+against a Service that does not exist, and the NetworkPolicies and the
+ServiceMonitor would select pods that are never created -- all of which reads
+as a broken seat rather than one that deliberately has no operator claw.
+
+The flag is a CUTOVER TOOL, not a supported two-path configuration: when the
+default flips, this gate and the operator path go together.
+*/}}
+{{- if not .Values.seat.sandboxed }}
+{{- if .Values.audience.enabled }}
+---
+# The route attendees actually use.
+#
+# Port 18789 is the Control UI, not the API port, and the one-hour
+# timeout matters: an agent run that streams for longer than the router
+# default is cut off mid-answer, which looks like the agent hanging.
+#
+# Hitting this URL ASSIGNS A SEAT when the broker is in play. Never test
+# the attendee link before doors open -- use the instance Route or
+# /health/ready instead.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: audience
+  namespace: {{ .Values.seat.namespace }}
+  labels:
+    app: claw
+    audience-route: "true"
+    demo.redhat.com/application: "openclaw-on-openshift"
+  annotations:
+    haproxy.router.openshift.io/timeout: "3600s"
+    argocd.argoproj.io/sync-wave: "10"
+spec:
+  host: {{ include "seat.audienceHost" . | quote }}
+  to:
+    kind: Service
+    name: instance
+    weight: 100
+  port:
+    targetPort: 18789
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+{{- end }}
+{{- end }}

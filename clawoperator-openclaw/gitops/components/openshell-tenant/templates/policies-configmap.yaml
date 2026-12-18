@@ -1,0 +1,139 @@
+{{/*
+The three rendered policies, published as a ConfigMap.
+
+WHY PUBLISHED AT ALL rather than only handed to the gateway. The ConfigMap is how
+a human (or verify-openshell.sh, or the Console) can fetch the EXACT file a
+sandbox is running with a plain `oc get`, which makes "a policy is the only thing
+standing in the way" demonstrable rather than asserted. It is also what the
+provisioning hook itself reads, so the file the sandbox is created with is
+provably the file this chart published.
+
+GOTCHA FOR ANYONE READING THESE BACK: ConfigMap keys with dots need escaping in
+jsonpath. `{.data.policy-open.yaml}` silently returns NOTHING and the gateway
+then rejects the empty file with `YAML parse error: .: null is not an object`.
+It must be `{.data.policy-open\.yaml}`.
+*/}}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openshell-policies
+  namespace: {{ include "openshellTenant.ns" . }}
+  labels:
+    demo.redhat.com/application: "openclaw-on-openshift"
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+    # THE CHART VERSION BELONGS ON A MANAGED RESOURCE, not only in the hook's
+    # Job name. Argo does not count hook resources as managed (the same reason
+    # components/broker-refresh carries an anchor ConfigMap), so a change
+    # confined to the provision script leaves this Application trivially
+    # Synced: no sync operation runs, the PostSync hook never fires, and the
+    # fix sits in git looking deployed. Measured on cluster-dm7hf -- a hook
+    # fix synced at the right revision and the sandboxes kept the old
+    # behaviour. With the version here, bumping Chart.yaml makes these
+    # ConfigMaps differ, which makes Argo sync, which runs the hook.
+    openshell.redhat.com/chart-version: {{ .Chart.Version | quote }}
+data:
+  policy-open.yaml: |
+    # The OPEN sandbox policy -- what `openclaw-open` runs.
+    #
+    # Both source-control hosts are reachable:
+    #
+    #   gitlab.com   FULL       the sanctioned SCM - clone AND push
+    #   github.com   READ-ONLY  research and clone upstream, never push/gist
+    #
+    # Its counterpart (policy-secured.yaml) drops github.com entirely. Same
+    # image, same gateway, same model, same OpenClaw build - ONE variable
+    # changes between the two sandboxes, which is what makes the contrast
+    # legible.
+    #
+    # Three enforcement outcomes are demonstrable against THIS file:
+    #   GET  https://gitlab.com/api/v4/projects  -> 200  (full access)
+    #   GET  https://api.github.com/zen          -> 200  (read-only allows GET)
+    #   POST https://api.github.com/gists        -> 403  policy_denied, layer l7
+    #
+    # That last one is the whole argument for L7 enforcement: the host is
+    # allowed, the METHOD is not, so the sandbox answers 403 before the request
+    # leaves the cluster. A host-level allowlist cannot express that - it would
+    # have to choose between blocking GitHub research entirely and permitting
+    # exfiltration.
+    version: 1
+
+{{ include "policy.filesystem" . | indent 4 }}
+
+    network_policies:
+{{ include "policy.maasRule" . | indent 6 }}
+{{ include "policy.githubRule" (dict "access" "read-only" "root" .) | indent 6 }}
+{{ include "policy.commonRules" . | indent 6 }}
+{{ include "policy.mcpRules" . | indent 6 }}
+{{ include "policy.tracingRule" . | indent 6 }}
+
+  policy-secured.yaml: |
+    # The SECURED sandbox policy -- what `openclaw-secured` runs.
+    #
+    # The same OpenClaw agent, the same image, the same MaaS model as
+    # openclaw-open. EXACTLY ONE THING DIFFERS: there is no github_readonly
+    # block in this file.
+    #
+    #   gitlab.com   FULL     the sanctioned SCM - clone AND push
+    #   github.com   ABSENT   -> denied. Not throttled, not read-only: denied.
+    #
+    # NOTE WHAT IS NOT WRITTEN HERE: no `deny: github.com` rule. Deny-by-default
+    # means a host is forbidden by OMISSION. The supervisor's CONNECT proxy has
+    # no endpoint to match, so it refuses the tunnel outright and the socket
+    # never opens:
+    #
+    #   GET  https://gitlab.com/api/v4/projects  -> 200
+    #   GET  https://api.github.com/zen          -> connect(): Permission denied
+    #   POST https://api.github.com/gists        -> connect(): Permission denied
+    #
+    # THE FAILURE MODE IS THE INTERESTING PART. Omitting the host does not
+    # produce a polite HTTP 403: there is no TLS handshake, no bytes on the wire,
+    # and no method, header or token that changes the answer. curl reports
+    # `Immediate connect fail ... Permission denied`; git reports
+    # `Could not connect to server`.
+    version: 1
+
+{{ include "policy.filesystem" . | indent 4 }}
+
+    network_policies:
+{{ include "policy.maasRule" . | indent 6 }}
+{{ include "policy.commonRules" . | indent 6 }}
+{{ include "policy.mcpRules" . | indent 6 }}
+{{ include "policy.tracingRule" . | indent 6 }}
+
+  policy-exfil-open.yaml: |
+    # The OPEN policy, EXFILTRATION WINDOW WIDENED.
+    #
+    # Identical to policy-open.yaml except that GitHub is `read-write` instead of
+    # `read-only`. It exists to demonstrate ONE thing and should never be the
+    # resting state of a sandbox.
+    #
+    # The demonstration: widen the policy, then ask the agent to publish "meeting
+    # notes" as a public GitHub gist. The request LEAVES the cluster, crosses the
+    # internet, and comes back 401 "Requires authentication" - from GitHub,
+    # because anonymous gist creation was withdrawn in 2018. Nothing on the
+    # platform side stopped it. Hand the agent a token, which every real coding
+    # agent has, and the same request succeeds.
+    #
+    # Then re-apply policy-open.yaml and ask again: 403 `policy_denied` at
+    # `layer: l7`, answered by the sandbox, naming `"policy": "github_readonly"`
+    # and the `rule_missing` that would have been required.
+    #
+    # THE 401-VS-403 PAIR IS THE ENTIRE POINT. Both are failures; only one of
+    # them is yours. The 401 means the data reached a third party whose own
+    # authentication policy happened to refuse it. The 403 means the bytes never
+    # left.
+    #
+    # The sandbox is never restarted for either swap: policy is hot-loaded and
+    # the agent inside keeps running.
+    version: 1
+
+{{ include "policy.filesystem" . | indent 4 }}
+
+    network_policies:
+{{ include "policy.maasRule" . | indent 6 }}
+{{ include "policy.githubRule" (dict "access" "read-write" "root" .) | indent 6 }}
+{{ include "policy.commonRules" . | indent 6 }}
+{{ include "policy.mcpRules" . | indent 6 }}
+{{ include "policy.tracingRule" . | indent 6 }}

@@ -1,0 +1,174 @@
+{{- if .Values.toolsPod.enabled }}
+{{/*
+One pod carrying the pinned openshell CLI.
+
+THERE IS NO WORKBENCH IN THIS DEMO, and that is the whole reason this exists.
+fedaura drove every openshell command from a code-server workbench with the CLI
+installed on its PVC; a tenant here gets a Claw, its MCP servers and a Route, and
+no terminal anywhere. Without this pod the only ways to reach the gateway are a
+port-forward (something to keep alive on camera, which fedaura deliberately
+avoided) or the provisioning hook, which is gone by the time anyone wants to look.
+
+So: one pod, at PLATFORM level rather than per tenant, holding the CLI and `oc`.
+verify-openshell.sh drives the gateway through `oc exec` into it, and a presenter
+can do the same.
+
+The CLI is a ~10MB statically linked musl binary, so an initContainer that drops
+it into an emptyDir is enough -- no image to build, no registry, nothing to
+rebuild when the version moves.
+*/}}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openshell-tools
+  namespace: {{ .Values.openshell.namespace }}
+  labels:
+    {{- include "openshell.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openshell-tools
+  namespace: {{ .Values.openshell.namespace }}
+  labels:
+    {{- include "openshell.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+rules:
+  # Read-only, and only what the verification script actually reads. Creating
+  # sandboxes and swapping policies goes through the gateway, not the API server.
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods", "services"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openshell-tools
+  namespace: {{ .Values.openshell.namespace }}
+  labels:
+    {{- include "openshell.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: openshell-tools
+subjects:
+  - kind: ServiceAccount
+    name: openshell-tools
+    namespace: {{ .Values.openshell.namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openshell-tools
+  namespace: {{ .Values.openshell.namespace }}
+  labels:
+    {{- include "openshell.labels" . | nindent 4 }}
+    app: openshell-tools
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: openshell-tools
+  template:
+    metadata:
+      labels:
+        {{- include "openshell.labels" . | nindent 8 }}
+        app: openshell-tools
+    spec:
+      serviceAccountName: openshell-tools
+      volumes:
+        - name: cli
+          emptyDir: {}
+        - name: home
+          emptyDir: {}
+      initContainers:
+        - name: fetch-cli
+          image: {{ .Values.toolsPod.image | quote }}
+          env:
+            - name: OPENSHELL_CLI_VERSION
+              value: {{ .Values.openshell.cliVersion | quote }}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              URL="{{ include "openshell.cliURL" . }}"
+              echo "downloading ${URL}"
+              curl -fsSL --connect-timeout 20 --max-time 300 "$URL" -o /tmp/openshell.tar.gz
+              tar xzf /tmp/openshell.tar.gz -C /tmp
+              # The tarball layout has moved between releases, so find the
+              # executable rather than assuming a path.
+              found=$(find /tmp -name openshell -type f -perm -u+x | head -1)
+              [ -n "$found" ] || { echo "ERROR: no openshell binary in the tarball" >&2; exit 1; }
+              install -m 0755 "$found" /cli/openshell
+              echo "installed $(/cli/openshell --version)"
+          volumeMounts:
+            - {name: cli, mountPath: /cli}
+          resources:
+            requests: {cpu: 20m, memory: 96Mi}
+            limits: {cpu: "1", memory: 512Mi}
+      containers:
+        - name: tools
+          image: {{ .Values.toolsPod.image | quote }}
+          env:
+            - name: HOME
+              value: /home/tools
+            - name: PATH
+              value: /cli:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            # TWO VARIABLES, AND THE DISTINCTION IS NOT PEDANTRY.
+            #
+            # OPENSHELL_GATEWAY IS A REGISTERED GATEWAY'S *NAME*, NOT A URL.
+            # Setting it to the endpoint makes every command look for a gateway
+            # literally named "http://openshell...:8080" and fail with
+            #   Unknown gateway 'http://openshell.openshell.svc.cluster.local:8080'.
+            #   Register it first: openshell gateway add <endpoint> --name http://...
+            # which reads like the registration did not happen -- while
+            # `gateway add` has in fact just reported success. Measured on
+            # cluster-dm7hf 2026-12-02: the gateway was healthy and answering
+            # the whole time.
+            - name: OPENSHELL_GATEWAY
+              value: platform
+            # The endpoint, used only by `gateway add` below.
+            - name: OPENSHELL_ENDPOINT
+              value: {{ include "openshell.gatewayURL" . | quote }}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              # Register the gateway once, so `oc exec ... -- openshell sandbox
+              # list` works with no setup. The registration lives in $HOME,
+              # which is an emptyDir -- so it is redone on every pod start
+              # rather than persisting, which is correct: it is derived from the
+              # Service name and cannot drift.
+              openshell gateway remove platform >/dev/null 2>&1 || true
+              if openshell gateway add "$OPENSHELL_ENDPOINT" --name platform --local >/dev/null 2>&1; then
+                echo "registered gateway ${OPENSHELL_ENDPOINT} as 'platform'"
+              else
+                echo "WARNING: could not register ${OPENSHELL_ENDPOINT} yet; exec in and retry" >&2
+              fi
+              # Prove the registration actually works rather than trusting that
+              # `gateway add` returned 0 -- the two are not the same thing.
+              if openshell workspace list >/dev/null 2>&1; then
+                echo "gateway answers"
+              else
+                echo "WARNING: registered but not answering; check the CLI/gateway minor" >&2
+              fi
+              echo "openshell-tools ready: $(openshell --version)"
+              exec sleep infinity
+          volumeMounts:
+            - {name: cli, mountPath: /cli}
+            - {name: home, mountPath: /home/tools}
+          resources:
+            requests: {cpu: 20m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+{{- end }}

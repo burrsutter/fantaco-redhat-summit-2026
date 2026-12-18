@@ -1,0 +1,45 @@
+build:
+  namespace: "session-broker"
+
+  # Where the Containerfile and sources are, inside the repo archive.
+  # NOTE: deliberately different from the rhpds mirror, because the two
+  # repos keep broker-pg in different places. Here it is under
+  # clawoperator-openclaw/; there it is at the repo root.
+  #
+  # revision is the feature branch, NOT main: this fork's main is 47
+  # commits behind upstream and does not contain clawoperator-openclaw
+  # /broker-pg at all. Pointing at main makes the fetch succeed and the
+  # build die on "cd: .../broker-pg: No such file or directory".
+  repoUrl: "https://github.com/blues-man/fantaco-redhat-summit-2026"
+  revision: "feat/gitops-openclaw-demo"
+  contextPath: "clawoperator-openclaw/broker-pg"
+  containerfile: "Containerfile"
+
+  # Pushed to the cluster's own registry: the broker is built here and
+  # consumed here, so there is nothing to gain from an external one.
+  imageStream: "session-broker"
+  tag: "latest"
+
+  # The OpenShift Pipelines operator. Installed by this chart because a
+  # stock cluster does not have it, and the Pipeline CRDs must exist
+  # before the Pipeline object can be applied.
+  installOperator: true
+  operatorChannel: "latest"
+
+  # How long the hook waits for the build, in 15s polls. 80 = 20 min.
+  # A first build pulls a nodejs base image and runs npm ci.
+  waitPolls: 80
+
+  # Create the broker's status key so its Deployment can start without a
+  # script run first. Create-if-absent in a hook, so
+  # update-broker-ocp.sh --rotate-status-key keeps working and its value
+  # is not reverted on the next sync.
+  createStatusKey: true
+  statusKey: ""
+
+# Always supplied by the parent Application; declared here so the chart
+# renders and lints standalone. It was missing, and the status-key
+# template read .Values.deployer.guid regardless -- fine in Argo, a nil
+# pointer for anyone running helm template on this chart alone.
+deployer:
+  guid: ""

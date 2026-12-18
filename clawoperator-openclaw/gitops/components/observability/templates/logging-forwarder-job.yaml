@@ -1,0 +1,191 @@
+{{- if and .Values.observability.loki.enabled .Values.observability.logging.enabled }}
+{{- $ns := .Values.observability.loki.namespace | default "openshift-logging" }}
+{{/*
+================================================================
+The ClusterLogForwarder, and the CA secret it cannot start without.
+================================================================
+
+A HOOK, NOT A MANIFEST, for the same reason logging-uiplugin.yaml is one: the
+ClusterLogForwarder CRD is registered by the Cluster Logging Operator CSV
+subscribed in logging-collector.yaml, and Argo would try to apply the CR in
+the same sync and fail with "no matches for kind ClusterLogForwarder". Argo
+then pins the whole Application to that revision and retries it, so a missing
+CRD takes down the MLflow and Loki resources alongside it.
+
+IT ALSO MINTS loki-gateway-ca, WHICH IS NOT OPTIONAL AND IS NOT CREATED BY
+ANYTHING ELSE. Vector talks to the LokiStack gateway over TLS signed by the
+cluster's service-CA. The CA arrives as a ConfigMap
+(logging-loki-gateway-ca-bundle, injected by the service-ca operator once the
+LokiStack exists), but the CLF's tls.ca stanza takes a SECRET. So the bundle
+has to be copied across, and it cannot be templated: its content does not
+exist at render time. Without it Vector starts, connects, and fails
+certificate verification on every push -- a healthy DaemonSet writing nothing.
+
+Create-if-absent is wrong here and the job does not do it: the bundle rotates,
+so this re-reads and re-applies on every sync.
+*/}}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: logging-forwarder-setup
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: logging-forwarder-setup
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+rules:
+  - apiGroups: ["observability.openshift.io"]
+    resources: ["clusterlogforwarders"]
+    verbs: ["get", "list", "create", "patch", "update"]
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create", "patch", "update"]
+  # The readiness poll at the end reads this. Omitting it does not fail
+  # the hook -- `oc get daemonset` just returns nothing, the counts stay 0,
+  # and the loop burns its full 10 minutes before warning that a collector
+  # which is in fact 16/16 Ready "is not fully ready". Measured on
+  # rosa-4brhx: `oc auth can-i get daemonsets` as this SA answered "no"
+  # while the DaemonSet was green.
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: logging-forwarder-setup
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: logging-forwarder-setup
+subjects:
+  - kind: ServiceAccount
+    name: logging-forwarder-setup
+    namespace: {{ $ns }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: logging-forwarder-setup
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      serviceAccountName: logging-forwarder-setup
+      restartPolicy: OnFailure
+      containers:
+        - name: setup
+          image: {{ .Values.observability.logging.image | quote }}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -euo pipefail
+              NS={{ $ns | quote }}
+              POLLS={{ .Values.observability.logging.waitPolls }}
+
+              # BY NAME, NOT `oc api-resources | grep`. Under pipefail, oc
+              # dies of SIGPIPE when grep closes the pipe on a match, so a
+              # SUCCESSFUL match reports as a failure and the loop burns its
+              # whole timeout with the CRD already present.
+              echo "waiting for the ClusterLogForwarder CRD"
+              for i in $(seq 1 "$POLLS"); do
+                if oc get crd clusterlogforwarders.observability.openshift.io >/dev/null 2>&1; then
+                  echo "  CRD registered after $((i*10))s"; break
+                fi
+                [ "$i" = "$POLLS" ] && {
+                  echo "ERROR: the Cluster Logging Operator never registered its CRD." >&2
+                  echo "  oc get csv -n $NS | grep cluster-logging" >&2
+                  exit 1; }
+                sleep 10
+              done
+
+              echo "waiting for the LokiStack gateway CA bundle"
+              for i in $(seq 1 "$POLLS"); do
+                CA=$(oc get cm logging-loki-gateway-ca-bundle -n "$NS" \
+                       -o jsonpath='{.data.service-ca\.crt}' 2>/dev/null || true)
+                [ -n "${CA:-}" ] && { echo "  bundle present (${#CA} bytes)"; break; }
+                [ "$i" = "$POLLS" ] && {
+                  echo "ERROR: logging-loki-gateway-ca-bundle never appeared." >&2
+                  echo "  Vector cannot verify the gateway without it." >&2
+                  exit 1; }
+                sleep 10
+              done
+
+              printf '%s' "$CA" > /tmp/ca-bundle.crt
+              oc create secret generic loki-gateway-ca -n "$NS" \
+                --from-file=ca-bundle.crt=/tmp/ca-bundle.crt \
+                --dry-run=client -o yaml | oc apply -f -
+
+              oc apply -n "$NS" -f - <<'CLF'
+              apiVersion: observability.openshift.io/v1
+              kind: ClusterLogForwarder
+              metadata:
+                name: instance
+                namespace: {{ $ns }}
+              spec:
+                serviceAccount:
+                  name: {{ .Values.observability.logging.serviceAccount }}
+                outputs:
+                  - name: default-lokistack
+                    type: lokiStack
+                    tls:
+                      ca:
+                        key: ca-bundle.crt
+                        secretName: loki-gateway-ca
+                    lokiStack:
+                      target:
+                        name: {{ .Values.observability.loki.stackName }}
+                        namespace: {{ $ns }}
+                      authentication:
+                        token:
+                          from: serviceAccount
+                pipelines:
+              {{- range .Values.observability.logging.inputs }}
+                  - name: {{ printf "%s-logs" . }}
+                    inputRefs:
+                      - {{ . }}
+                    outputRefs:
+                      - default-lokistack
+              {{- end }}
+              CLF
+              echo "ClusterLogForwarder applied"
+
+              echo "waiting for the Vector collector DaemonSet"
+              for i in $(seq 1 "$POLLS"); do
+                D=$(oc get daemonset -n "$NS" -l app.kubernetes.io/component=collector \
+                      -o jsonpath='{.items[0].status.desiredNumberScheduled}' 2>/dev/null || echo 0)
+                R=$(oc get daemonset -n "$NS" -l app.kubernetes.io/component=collector \
+                      -o jsonpath='{.items[0].status.numberReady}' 2>/dev/null || echo 0)
+                if [ "${D:-0}" -gt 0 ] && [ "${D:-0}" = "${R:-0}" ]; then
+                  echo "  collector ready on ${R}/${D} nodes"; exit 0
+                fi
+                sleep 10
+              done
+              echo "WARNING: the collector DaemonSet is not fully ready." >&2
+              echo "  The forwarder is applied; check 'oc get pods -n $NS -l app.kubernetes.io/component=collector'." >&2
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+{{- end }}

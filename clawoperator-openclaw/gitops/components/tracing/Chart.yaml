@@ -1,0 +1,12 @@
+apiVersion: v2
+name: tracing
+description: >-
+  One shared OpenTelemetry Collector forwarding OpenClaw traces into the
+  RHOAI-managed MLflow. Replaces the standalone community MLflow as the
+  trace backend.
+type: application
+version: 0.3.0
+
+# WHEN YOU EDIT THE HOOK SCRIPT HERE, BUMP THIS VERSION.
+# The hook Job name includes .Chart.Version, so without a bump the
+# already-finished Job from last time is what stays on the cluster.
