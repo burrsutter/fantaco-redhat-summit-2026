@@ -16,22 +16,61 @@ point it at this repo, and tick the LiteMaaS box. Nothing else.
 | Duration | longer than the event |
 | Number of users | becomes the seat count |
 
-**Standalone**, against a cluster you built yourself:
+**Standalone**, against a cluster you built yourself — use the script,
+not a bare `oc apply`:
 
 ```bash
-oc apply -f bootstrap/root-application.yaml
+cp ../../.env.example ../../.env     # set MAAS_UPSTREAM_API_KEY and MAAS_MODEL
+oc login ... -u cluster-admin
+cd clawoperator-openclaw
+SEATS=150 ./install-gitops.sh --check    # report what it would do, change nothing
+SEATS=150 ./install-gitops.sh            # install, wait, then prove it works
 ```
 
-> **Status: synced once, at one seat.** On `sv68v` — a self-managed
-> OCP-on-AWS (IPI) sandbox, 19/20 Nov — 14 Applications reached
-> Synced+Healthy, preflight passed 19/19, and the MaaS smoke test
-> inferred 200. It has never rendered N seats on a live cluster and has
-> never run on ROSA. See
-> [`HANDOFF-gitops-findings.md`](HANDOFF-gitops-findings.md).
+`bootstrap/root-application.yaml` still works, but it hands Argo the
+chart defaults and nothing else. The script discovers the four values
+Helm cannot find for itself under Argo — apps domain, GUID, default
+StorageClass and **the ingress certificate secret name, which is
+different on ROSA and fails four layers from the cause if wrong** — and
+creates the seat identities before the chart needs them. It then ends by
+proving function rather than reading Argo's own opinion of itself:
 
-The chart lives **only on `feat/gitops-openclaw-demo`**, so that is
-what `bootstrap/root-application.yaml` and `gitops.revision` point at.
-Both have to change together if the tree is merged to `main`.
+```bash
+SEATS=150 ./install-gitops.sh --verify   # any time, on an existing cluster
+```
+
+> **Status: run at 150 seats on ROSA HCP.** `rosa-jm92h`, 15 Dec 2026,
+> 14 nodes, 618 Applications green in ~23 min and all nine functional
+> checks passing — sandboxes, console proxies, per-seat MaaS keys, a real
+> inference, the log collector, the Limitador scrape label and the broker
+> pool. Previously at 100 seats on `rosa-4brhx` (11 Dec) and at one seat
+> on the self-managed OCP-on-AWS sandbox `sv68v` (19 Nov). The defects
+> each of those runs exposed are fixed in this tree; see
+> [`HANDOFF-gitops-findings.md`](HANDOFF-gitops-findings.md).
+>
+> **RHOAI 3.6 is the default and it breaks a fresh install in two ways
+> this chart now works around** — the ai-gateway controller OOMKills at
+> 256Mi on a seat fleet, and the MCP lifecycle operator needs
+> cert-manager, which ROSA does not ship. Both are handled in
+> `components/rhoai`. Neither failure reports its own cause and Argo
+> stays green through both.
+
+The chart lives **only on `feat/gitops-openclaw-demo`**, so that is what
+`bootstrap/root-application.yaml` and `gitops.revision` point at — and
+Argo re-reads them on every sync, not just at install. `main` carries a
+copy of the tree for reading, but installing from it is not supported
+until those five pins move together:
+
+```
+values.yaml                        gitops.revision
+bootstrap/root-application.yaml    targetRevision
+templates/_helpers.tpl             openclaw.revision fallback
+components/seat-runtime/values.yaml
+components/broker-build/values.yaml
+```
+
+Deleting the feature branch after a merge breaks every child Application
+on any running cluster immediately.
 
 ## How RHDP feeds the MaaS key
 
