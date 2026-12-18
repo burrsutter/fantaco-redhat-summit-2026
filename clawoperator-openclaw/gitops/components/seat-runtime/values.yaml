@@ -32,7 +32,7 @@ skills:
   # both of these with openclaw.repoURL/revision, so this pair only
   # applies when the sub-chart is installed on its own.
   repoUrl: "https://github.com/blues-man/fantaco-redhat-summit-2026"
-  revision: "feat/gitops-openclaw-demo"
+  revision: "main"
   # Only quote-builder is seeded today; claw_skills/ holds others that
   # belong to different demos.
   names:

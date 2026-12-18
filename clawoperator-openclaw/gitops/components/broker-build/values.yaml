@@ -11,7 +11,7 @@ build:
   # /broker-pg at all. Pointing at main makes the fetch succeed and the
   # build die on "cd: .../broker-pg: No such file or directory".
   repoUrl: "https://github.com/blues-man/fantaco-redhat-summit-2026"
-  revision: "feat/gitops-openclaw-demo"
+  revision: "main"
   contextPath: "clawoperator-openclaw/broker-pg"
   containerfile: "Containerfile"
 

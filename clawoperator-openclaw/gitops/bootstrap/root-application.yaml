@@ -33,7 +33,7 @@ spec:
     # NOT main: this chart does not exist there yet, and Argo fails the
     # Application with "path does not exist". Change both this and
     # gitops.revision in values.yaml when the tree merges to main.
-    targetRevision: feat/gitops-openclaw-demo
+    targetRevision: main
     path: clawoperator-openclaw/gitops
     helm:
       parameters:

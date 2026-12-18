@@ -55,22 +55,34 @@ SEATS=150 ./install-gitops.sh --verify   # any time, on an existing cluster
 > `components/rhoai`. Neither failure reports its own cause and Argo
 > stays green through both.
 
-The chart lives **only on `feat/gitops-openclaw-demo`**, so that is what
-`bootstrap/root-application.yaml` and `gitops.revision` point at — and
-Argo re-reads them on every sync, not just at install. `main` carries a
-copy of the tree for reading, but installing from it is not supported
-until those five pins move together:
+**Install from `main`.** The tree used to live only on
+`feat/gitops-openclaw-demo` and every revision pin named that branch;
+they now all name `main`, so `main` is the supported source and the
+branch is history.
+
+Argo re-reads those pins on **every sync**, not just at install, which is
+why they have to move together. There are seven, and the two in the
+script are easy to miss:
 
 ```
-values.yaml                        gitops.revision
-bootstrap/root-application.yaml    targetRevision
-templates/_helpers.tpl             openclaw.revision fallback
-components/seat-runtime/values.yaml
-components/broker-build/values.yaml
+gitops/values.yaml                        gitops.revision
+gitops/bootstrap/root-application.yaml    targetRevision
+gitops/templates/_helpers.tpl             openclaw.revision fallback
+gitops/components/seat-runtime/values.yaml
+gitops/components/broker-build/values.yaml
+install-gitops.sh                         GITOPS_REVISION default (x2)
 ```
 
-Deleting the feature branch after a merge breaks every child Application
-on any running cluster immediately.
+Override per install with `GITOPS_REVISION=<branch> ./install-gitops.sh`
+to test a feature branch without editing any of them.
+
+A cluster installed while the pins still said `feat/gitops-openclaw-demo`
+keeps fetching that branch until its root Application is repointed, so
+do not delete the branch on the assumption that nothing uses it — check
+`oc get applications.argoproj.io -A -o jsonpath='{..targetRevision}'`
+first. Note the qualified resource name: on a cluster with RHOAI,
+`oc get applications` resolves to `applications.app.k8s.io` and returns
+nothing at all.
 
 ## How RHDP feeds the MaaS key
 

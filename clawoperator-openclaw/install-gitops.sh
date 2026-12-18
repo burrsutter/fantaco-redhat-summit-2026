@@ -236,7 +236,7 @@ spec:
   project: default
   source:
     repoURL: ${GITOPS_REPO:-https://github.com/blues-man/fantaco-redhat-summit-2026.git}
-    targetRevision: ${GITOPS_REVISION:-feat/gitops-openclaw-demo}
+    targetRevision: ${GITOPS_REVISION:-main}
     path: $CHART_PATH
     helm:
       parameters:
@@ -570,7 +570,7 @@ case "$MODE" in
     hdr "check mode"
     note "nothing was changed. Install would apply $APP_NAME from"
     note "  ${GITOPS_REPO:-https://github.com/blues-man/fantaco-redhat-summit-2026.git}"
-    note "  ${GITOPS_REVISION:-feat/gitops-openclaw-demo} / $CHART_PATH"
+    note "  ${GITOPS_REVISION:-main} / $CHART_PATH"
     exit $(( FAILED > 0 ))
     ;;
   verify) verify; exit $? ;;

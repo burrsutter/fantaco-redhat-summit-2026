@@ -23,7 +23,7 @@ gitops:
   # carries the chart — main does not yet. Change it here and in
   # bootstrap/root-application.yaml when the tree merges.
   repoUrl: "https://github.com/blues-man/fantaco-redhat-summit-2026.git"
-  revision: "feat/gitops-openclaw-demo"
+  revision: "main"
   # Path to this chart inside the repo.
   basePath: "clawoperator-openclaw/gitops"
   # RHDP injects these two; leave empty.

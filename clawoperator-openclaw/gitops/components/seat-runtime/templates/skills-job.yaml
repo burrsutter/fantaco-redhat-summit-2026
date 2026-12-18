@@ -43,10 +43,12 @@ and retry from seat-keys), but the archive fetch and the AGENTS.md
 append are new. Expect to debug the first run.
 */}}
 {{/*
-refs/heads/ is REQUIRED, not optional tidiness. A branch name
-containing a slash -- feat/gitops-openclaw-demo -- makes
-/archive/<branch>.tar.gz ambiguous, and GitHub serves something that
-is not the archive. The symptom is not a 404: tar succeeds and the
+refs/heads/ is REQUIRED, not optional tidiness. A revision containing
+a slash -- as feat/gitops-openclaw-demo did, before this tree moved to
+main -- makes /archive/<branch>.tar.gz ambiguous, and GitHub serves
+something that is not the archive. The default revision no longer has a
+slash, which is exactly why this must stay: nothing will fail here until
+someone points skills.revision at a branch that does. The symptom is not a 404: tar succeeds and the
 content is simply absent, so the job reports
 "workspace-templates missing from the archive".
 */}}
