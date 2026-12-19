@@ -14,7 +14,15 @@
 #   - Dashboard feature flags (genAiStudio, mlflow, guardrails, mcpCatalog)
 #     default to false in OdhDashboardConfig AND the dashboard caches the
 #     CR. After changing them: oc rollout restart deploy/rhods-dashboard.
-apiVersion: datasciencecluster.opendatahub.io/v2
+{{/*
+v3, NOT v2. RHOAI 3.6 serves both and v3 is the STORAGE version; the two
+schemas differ in exactly the fields below. Apply v3-shaped content under
+v2 and the API server accepts the object and PRUNES what v2 does not know,
+with no error and nothing OutOfSync. Measured on cluster-d6shc: Argo
+reported the sync Succeeded while aiHub and dashboard.maasPortal read back
+empty every time. The 3.6 release notes carry the full mapping table.
+*/}}
+apiVersion: datasciencecluster.opendatahub.io/v3
 kind: DataScienceCluster
 metadata:
   name: {{ .Values.rhoai.dscName }}
@@ -26,8 +34,16 @@ metadata:
     demo.redhat.com/application: "openclaw-on-openshift"
 spec:
   components:
+    # SPLIT IN TWO IN 3.6. dashboard.managementState no longer exists; the
+    # old key is dropped silently and only `standard` gets defaulted on.
+    # maasPortal is THE API KEYS PAGE -- left unset it reads as Removed, the
+    # dashboard loads fine, models-as-a-service reports Ready, and there is
+    # nowhere to obtain a key.
     dashboard:
-      managementState: Managed
+      standard:
+        managementState: Managed
+      maasPortal:
+        managementState: Managed
     kserve:
       managementState: Managed
     aigateway:
@@ -44,7 +60,10 @@ spec:
     # requiredComponents: [MODEL_REGISTRY], on top of their own feature
     # flags. With this Removed, those pages stay hidden even with
     # mcpCatalog and mcpRegistry set to true. Cost an hour on rosa-tztnl.
-    modelregistry:
+    # RENAMED TO aiHub IN 3.6, and the old key is dropped silently. This is
+    # what the "AI hub -> MCP servers" and "AI hub -> Catalog" nav items
+    # hang off, so losing it removes the MCP catalog from the dashboard.
+    aiHub:
       managementState: Managed
     # Required by the Gen AI studio Playground nav item.
     ogx:
@@ -56,19 +75,17 @@ spec:
     # `guardrails: false` flag does not prevent the probe.
     trustyai:
       managementState: Managed
+    # feastoperator, llamastackoperator and trainingoperator were listed
+    # here as Removed. All three are gone from the 3.6 v3 schema and are
+    # dropped without comment, so they documented a decision the cluster no
+    # longer records.
     aipipelines:
-      managementState: Removed
-    feastoperator:
-      managementState: Removed
-    llamastackoperator:
       managementState: Removed
     ray:
       managementState: Removed
     sparkoperator:
       managementState: Removed
     trainer:
-      managementState: Removed
-    trainingoperator:
       managementState: Removed
     workbenches:
       managementState: Removed

@@ -91,7 +91,14 @@ spec:
     exporters:
       otlphttp/mlflow:
         endpoint: {{ .Values.tracing.mlflowService | quote }}
-        traces_endpoint: {{ printf "%s/v1/traces" .Values.tracing.mlflowService | quote }}
+        # /mlflow/v1/traces ON 3.6, NOT /v1/traces. 3.5 served OTLP ingest at
+        # the bare path while the REST API lived under /mlflow; 3.6 moved
+        # ingest under the same prefix and the old path 404s. MLflow answers
+        # 404 for an unknown workspace AND an unknown path, so this reads as
+        # "workspace not found" and sends you after RBAC. Tell them apart:
+        #   POST <svc>/v1/traces         -> 404  wrong path
+        #   POST <svc>/mlflow/v1/traces  -> 400  right path, empty body
+        traces_endpoint: {{ printf "%s/mlflow/v1/traces" .Values.tracing.mlflowService | quote }}
         # LOAD-BEARING. gzip makes MLflow answer HTTP 400.
         compression: none
         auth:

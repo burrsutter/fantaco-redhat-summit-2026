@@ -61,6 +61,12 @@ metadata:
   name: rhoai-mlflow-db
   namespace: {{ $ns }}
   annotations:
+    # SERVER-SIDE APPLY. storage.className is empty by default so
+    # storageClassName is omitted and Kubernetes defaults it; under
+    # client-side apply Argo then tries to REMOVE a field it never set and
+    # the API server refuses (PVC spec is immutable). That fails the whole
+    # Application sync and skips everything after it.
+    argocd.argoproj.io/sync-options: ServerSideApply=true
     argocd.argoproj.io/sync-wave: "1"
 spec:
   accessModes: [ReadWriteOnce]

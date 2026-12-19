@@ -11,6 +11,10 @@ rhoai:
   certManager:
     enabled: true
     name: "openshift-cert-manager-operator"
+    # MUST MATCH ANY OPERATORGROUP ALREADY IN THAT NAMESPACE -- OLM allows
+    # exactly one. Defaults to RHDP's name so Argo adopts rather than
+    # duplicates. See templates/cert-manager-operator.yaml.
+    operatorGroupName: "cert-manager-operator-og"
     namespace: "cert-manager-operator"
     channel: "stable-v1"
   # AI GATEWAY CONTROLLER MEMORY. RHOAI 3.6.0 ships it at 256Mi, which

@@ -41,7 +41,12 @@ metadata:
 apiVersion: operators.coreos.com/v1
 kind: OperatorGroup
 metadata:
-  name: {{ .Values.rhoai.certManager.name }}
+  # MUST MATCH THE OPERATORGROUP ALREADY IN THAT NAMESPACE. RHDP installs
+  # cert-manager before Argo CD exists, as `cert-manager-operator-og`. A
+  # second OperatorGroup makes OLM refuse to resolve the Subscription, which
+  # fails the rhoai sync at wave 2 and silently skips the DataScienceCluster
+  # at wave 10 -- MaaS, MCP and every tenant dead, Argo still green.
+  name: {{ .Values.rhoai.certManager.operatorGroupName | default "cert-manager-operator-og" }}
   namespace: {{ .Values.rhoai.certManager.namespace }}
   annotations:
     argocd.argoproj.io/sync-wave: "2"
